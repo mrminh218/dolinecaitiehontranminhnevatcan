@@ -1,0 +1,267 @@
+// ================================================================
+// junction_route.h  -  Ngã rẽ + lộ trình cho xe dò line (ESP32-S3)
+// 2 mắt dò line digital ở hai bên: chân 9 (trái), 10 (phải)
+//
+// #include file này SAU khi đã khai báo: enum state,
+// sensorValues, lastError, integral, lastLineDirection, wasLost, speedScale,
+// currentState, WALL_SPEED, TURN_SPEED, RGB_PIN, và các hàm
+// setMotors(), readLinePosition(bool&), brakeHard().
+// ================================================================
+#pragma once
+
+// ---------------- 1. PHẦN CỨNG ----------------
+#define SIDE_L_PIN 9
+#define SIDE_R_PIN 10
+bool SIDE_ACTIVE_HIGH  = true;    // true: thấy vạch đen -> chân = HIGH
+bool SWAP_SIDE_SENSORS = false;   // đổi nếu gắn nhầm trái/phải
+
+// ---------------- 2. THÔNG SỐ ----------------
+#define JUNC_HI            600    // mắt chính "chắc chắn là vạch" (nền trắng thật < 120)
+#define BOX_HI             850    // mắt chính coi là đen đặc (ô đích)
+#define JUNC_CONFIRM_MS      8    // mắt bên phải sáng liên tục ngần này ms
+#define JUNC_REARM_MS       30    // cả 2 mắt bên tắt liên tục ngần này ms mới bắt ngã rẽ tiếp
+#define JUNC_COOLDOWN_MS   300
+#define JUNC_MAX_ERR      1500    // |lastError| lớn hơn mức này thì bỏ qua (chống nhiễu)
+#define JUNC_CREEP_MS      120    // nhích từ lúc phanh đến khi trục bánh trùng tâm ngã rẽ (PHẢI CHỈNH)
+#define JUNC_CLEAR_MAX_MS  400    // đi thẳng qua ngã rẽ tối đa
+#define JUNC_TURN_MAX_MS  1500    // xoay tối đa trước khi bỏ cuộc
+#define GAP_STRAIGHT_MS    130    // mất line: đi thẳng vượt đoạn đứt trước khi quay tìm
+#define SEARCH_MAX_MS     1800    // tổng thời gian tìm line trước khi bỏ cuộc
+
+// ---------------- 3. ĐIỀU KIỆN DỪNG (tùy chỉnh) ----------------
+bool     JUNCTION_ENABLED      = true;   // false: tắt hẳn xử lý ngã rẽ
+bool     STOP_AT_ROUTE_END     = true;   // hết route mà gặp ngã rẽ: true dừng, false đi thẳng nếu có thể
+bool     STOP_ON_BLACK_BOX     = true;   // gặp ô đen đặc (đích) thì dừng
+bool     ROUTE_MISMATCH_STOP   = true;   // route không khớp thực tế: true dừng, false đi theo hình dạng thực
+uint32_t STOP_AFTER_MS         = 0;      // 0 = tắt; tổng thời gian chạy (ms)
+uint8_t  STOP_AFTER_JUNCTIONS  = 0;      // 0 = tắt; dừng sau N ngã rẽ đã xử lý
+uint32_t STOP_ON_LOST_MS       = 0;      // 0 = không dừng (sau SEARCH_MAX_MS quay về kiểu xoay cũ); >0 = dừng sau ngần này ms
+bool   (*userStopCheck)()      = nullptr; // hàm riêng: trả true thì dừng
+
+// ---------------- 4. LỘ TRÌNH ----------------
+enum JuncAction : uint8_t { J_STRAIGHT, J_LEFT, J_RIGHT, J_STOP };
+#define ROUTE_MAX 32
+JuncAction route[ROUTE_MAX] = { J_STRAIGHT, J_LEFT, J_RIGHT, J_STOP };
+uint8_t  routeLen = 4;
+uint8_t  routeIdx = 0;
+uint8_t  juncCount = 0;
+uint32_t runStartMs = 0;
+uint32_t juncCooldownUntil = 0;
+bool     juncArmed = true;
+
+// Nạp route từ chuỗi: S thẳng, L trái, R phải, X dừng. Ví dụ loadRoute("SLRX");
+void loadRoute(const char* s) {
+  routeLen = 0;
+  for (; *s && routeLen < ROUTE_MAX; s++) {
+    switch (toupper(*s)) {
+      case 'S': route[routeLen++] = J_STRAIGHT; break;
+      case 'L': route[routeLen++] = J_LEFT;     break;
+      case 'R': route[routeLen++] = J_RIGHT;    break;
+      case 'X': route[routeLen++] = J_STOP;     break;
+      default: break;
+    }
+  }
+  routeIdx = 0;
+}
+
+// GỌI khi bắt đầu một lượt chạy (lúc chuyển STANDBY -> LINE_FOLLOW)
+void routeStart() {
+  routeIdx = 0;
+  juncCount = 0;
+  runStartMs = millis();
+  juncCooldownUntil = 0;
+  juncArmed = true;
+}
+
+// ---------------- 5. HÀM PHỤ ----------------
+void sideInit() {
+  pinMode(SIDE_L_PIN, INPUT);
+  pinMode(SIDE_R_PIN, INPUT);
+}
+
+bool readSide(bool right) {
+  if (SWAP_SIDE_SENSORS) right = !right;
+  int v = digitalRead(right ? SIDE_R_PIN : SIDE_L_PIN);
+  return SIDE_ACTIVE_HIGH ? (v == HIGH) : (v == LOW);
+}
+
+bool straightSeen() {
+  return sensorValues[1] >= JUNC_HI || sensorValues[2] >= JUNC_HI || sensorValues[3] >= JUNC_HI;
+}
+
+bool allMainBlack() {
+  for (int i = 0; i < 5; i++) if (sensorValues[i] < BOX_HI) return false;
+  return true;
+}
+
+void finishRun(const char* why) {
+  setMotors(0, 0);
+  Serial.printf(">>> DUNG: %s (so nga re=%u, routeIdx=%u)\n", why, juncCount, routeIdx);
+  neopixelWrite(RGB_PIN, 40, 0, 0);
+  currentState = ROBOT_STANDBY;
+}
+
+// Gọi mỗi vòng trong handleLineFollow(). true = đã dừng xe.
+bool runStopCheck() {
+  if (STOP_AFTER_MS && millis() - runStartMs >= STOP_AFTER_MS) { finishRun("het gio"); return true; }
+  if (STOP_AFTER_JUNCTIONS && juncCount >= STOP_AFTER_JUNCTIONS) { finishRun("du so nga re"); return true; }
+  if (userStopCheck && userStopCheck()) { finishRun("dieu kien nguoi dung"); return true; }
+  return false;
+}
+
+// Lịch sử error để đoán hướng khi mất line
+float errHist[8] = {0};
+uint8_t errHistIdx = 0;
+void errHistPush(float e) { errHist[errHistIdx++ & 7] = e; }
+float errTrend() { float s = 0; for (int i = 0; i < 8; i++) s += errHist[i]; return s; }
+
+// ---------------- 6. PHÁT HIỆN NGÃ RẼ ----------------
+// Gọi mỗi vòng trong handleLineFollow(), SAU khối né vật cản, TRƯỚC followLine()
+bool junctionDetect() {
+  static uint32_t since = 0, clearSince = 0;
+  if (!JUNCTION_ENABLED) return false;
+  bool l = readSide(false), r = readSide(true);
+
+  if (!l && !r) {                                   // cả hai bên trống
+    since = 0;
+    if (!clearSince) clearSince = millis();
+    else if (millis() - clearSince >= JUNC_REARM_MS) juncArmed = true;
+    return false;
+  }
+  clearSince = 0;
+  if (!juncArmed || millis() < juncCooldownUntil || fabs(lastError) > JUNC_MAX_ERR) {
+    since = 0;
+    return false;
+  }
+  if (!since) since = millis();
+  if (millis() - since >= JUNC_CONFIRM_MS) {
+    since = 0;
+    juncArmed = false;                              // khóa đến khi cả 2 bên trống
+    return true;
+  }
+  return false;
+}
+
+// ---------------- 7. XOAY TẠI CHỖ ĐẾN KHI BẮT LẠI LINE ----------------
+bool spinToLine(bool left) {
+  bool h = false;
+  setMotors(left ? -TURN_SPEED : TURN_SPEED, left ? TURN_SPEED : -TURN_SPEED);
+  uint32_t t0 = millis();
+  while (millis() - t0 < JUNC_TURN_MAX_MS) {        // pha 1: rời line đang đứng
+    readLinePosition(h);
+    if (sensorValues[2] < JUNC_HI) break;
+  }
+  uint8_t ok = 0;
+  while (millis() - t0 < JUNC_TURN_MAX_MS) {        // pha 2: bắt line mới (2 lần liên tiếp)
+    readLinePosition(h);
+    ok = (sensorValues[2] >= JUNC_HI) ? ok + 1 : 0;
+    if (ok >= 2) { setMotors(0, 0); delay(30); return true; }
+  }
+  setMotors(0, 0);
+  return false;
+}
+
+// ---------------- 8. XỬ LÝ NGÃ RẼ (state ROBOT_JUNCTION) ----------------
+void handleJunction() {
+  bool h = false;
+  bool seenL = readSide(false), seenR = readSide(true);
+  bool boxAll = true;
+
+  brakeHard();
+  setMotors(WALL_SPEED, WALL_SPEED);                // nhích thẳng, KHÔNG dùng PID (tránh bị kéo vào nhánh)
+  uint32_t t0 = millis();
+  while (millis() - t0 < JUNC_CREEP_MS) {
+    readLinePosition(h);
+    bool l = readSide(false), r = readSide(true);
+    seenL |= l;
+    seenR |= r;
+    if (!(l && r && allMainBlack())) boxAll = false;
+  }
+  setMotors(0, 0);
+  delay(40);
+  readLinePosition(h);
+  bool seenS = straightSeen();
+
+  if (boxAll && STOP_ON_BLACK_BOX) { finishRun("o den dich"); return; }
+
+  if (!seenL && !seenR) {                           // nhiễu thoáng qua
+    juncCooldownUntil = millis() + JUNC_COOLDOWN_MS;
+    currentState = ROBOT_LINE_FOLLOW;
+    return;
+  }
+
+  juncCount++;
+  bool corner = !seenS && (seenL != seenR);         // góc cua gắt: không tốn bước route
+  JuncAction act;
+  if (corner)                    act = seenL ? J_LEFT : J_RIGHT;
+  else if (routeIdx < routeLen)  act = route[routeIdx++];
+  else                           act = STOP_AT_ROUTE_END ? J_STOP : (seenS ? J_STRAIGHT : J_STOP);
+
+  bool ok = (act == J_STOP) || (act == J_STRAIGHT && seenS) ||
+            (act == J_LEFT && seenL) || (act == J_RIGHT && seenR);
+  if (!ok) act = (!ROUTE_MISMATCH_STOP && seenS) ? J_STRAIGHT : J_STOP;
+
+  Serial.printf("JUNC #%u L=%d R=%d S=%d corner=%d -> act=%d (routeIdx=%u)\n",
+                juncCount, seenL, seenR, seenS, corner, (int)act, routeIdx);
+
+  if (act == J_STOP) { finishRun("route STOP / khong khop"); return; }
+
+  if (act == J_STRAIGHT) {                          // đi thẳng qua vạch ngang
+    setMotors(WALL_SPEED, WALL_SPEED);
+    t0 = millis();
+    while (millis() - t0 < JUNC_CLEAR_MAX_MS && (readSide(false) || readSide(true))) readLinePosition(h);
+    lastLineDirection = 0;
+  } else {
+    bool left = (act == J_LEFT);
+    if (!spinToLine(left)) { finishRun("khong bat lai duoc line sau khi re"); return; }
+    lastLineDirection = left ? -1 : 1;
+  }
+
+  integral = 0;
+  lastError = 0;
+  wasLost = false;
+  speedScale = 1.0f;
+  juncCooldownUntil = millis() + JUNC_COOLDOWN_MS;
+  currentState = ROBOT_LINE_FOLLOW;
+}
+
+// ---------------- 9. MẤT LINE (tùy chọn, gọi từ nhánh mất line của followLine) ----------------
+// true = tìm lại được line; false = không tìm thấy (đã dừng xe nếu STOP_ON_LOST_MS > 0)
+bool recoverLine() {
+  bool h = false;
+  uint32_t tLost = millis();
+  uint32_t limit = STOP_ON_LOST_MS ? STOP_ON_LOST_MS : SEARCH_MAX_MS;
+
+  setMotors(WALL_SPEED + 20, WALL_SPEED + 20);      // 1. đoạn đứt vạch: đi thẳng vượt qua
+  uint32_t t0 = millis();
+  while (millis() - t0 < GAP_STRAIGHT_MS) {
+    readLinePosition(h);
+    if (h) return true;
+  }
+
+  int dir;                                          // 2. chọn hướng quét: mắt bên > xu hướng error > lần cuối
+  if (readSide(false) && !readSide(true))      dir = -1;
+  else if (readSide(true) && !readSide(false)) dir = 1;
+  else if (fabs(errTrend()) > 100)             dir = (errTrend() > 0) ? 1 : -1;
+  else                                         dir = (lastLineDirection != 0) ? lastLineDirection : 1;
+
+  uint32_t span = 250;                              // 3. quét rộng dần: phải, trái x2, phải x4...
+  while (millis() - tLost < limit) {
+    setMotors(dir * TURN_SPEED, -dir * TURN_SPEED);
+    t0 = millis();
+    while (millis() - t0 < span && millis() - tLost < limit) {
+      readLinePosition(h);
+      if (h) { setMotors(0, 0); return true; }
+    }
+    dir = -dir;
+    span *= 2;
+  }
+  if (STOP_ON_LOST_MS) finishRun("mat line");
+  return false;                                     // caller tự xoay theo cách cũ
+}
+
+// Kiểm tra mắt bên khi lắp xong: gọi trong loop() hoặc nút nhấn, xem Serial
+void sideSelfTest() {
+  Serial.printf("SIDE L=%d R=%d | main %u %u %u %u %u\n", readSide(false), readSide(true),
+                sensorValues[0], sensorValues[1], sensorValues[2], sensorValues[3], sensorValues[4]);
+}

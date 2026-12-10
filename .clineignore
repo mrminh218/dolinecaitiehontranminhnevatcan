@@ -1,0 +1,13 @@
+# PlatformIO build & cache directories (Huge token savers)
+.pio/
+.vscode/
+.git/
+
+# Ignore legacy docs after initial migration if needed (keep commented out for the first run!)
+# docs/
+
+# Compiled binaries and logs
+*.bin
+*.elf
+*.map
+*.log
