@@ -1,4 +1,3 @@
-
 #include <Arduino.h>
 
 // ================================================================
@@ -29,14 +28,12 @@ const uint8_t SENSOR_PINS[5] = {4, 5, 6, 7, 8};
 #define ARC_BACK_SLOW    70   // bánh trong khi bẻ về, để không xoay quanh đuôi vật
 #define SIDE_SEEN_CM     60   // thay số 45 cứng trong bước 2
 #define LOST_NEED         4   // thay số 2 cứng trong bước 2
-#define OBS_CONFIRM       3
-
+#define OBS_CONFIRM       3   // số lần đo liên tiếp
 #define IGNORE_MS       600
-#define OBS_CONFIRM       3   // số lần đo liên tiếp, cũ là số 2 cứng
-#define CURVE_ERR_LIMIT 800   // cũ là số 1800 cứng, chỉnh theo thực tế
-
-#define CURVE_ERR_LIMIT 800   // giả định lastError nằm trong ±2000, chỉnh theo thực tế
-#define OBSTACLE_CM     18 // gặp vật gần hơn mức này thì né
+#define CURVE_ERR_LIMIT 700   // thu hẹp ngưỡng coi là chạy thẳng (cũ 800)
+#define OBSTACLE_CM     13    // giảm khoảng cách né vật cản (cũ 18cm)
+#define SLOW_DOWN_CM    35    // chỉ bắt đầu giảm tốc khi vật cách < 35cm (cũ 60cm)
+#define VERY_CLOSE_CM    8    // ngưỡng cực gần cần >= 2 lần đo xác nhận (cũ 12cm)
 volatile int g_obstacleCm = OBSTACLE_CM; // mutable copy for remote tuning (Core 0 <-> Core 1)
 #define WALL_TARGET_CM  10   // khoảng cách giữ với vật khi đi vòng
 #define WALL_SPEED      105
@@ -75,6 +72,7 @@ uint16_t sensorMax[5] = {0, 0, 0, 0, 0};
 uint16_t sensorValues[5];
 float speedScale = 1.0f;   // 1.0 = full tốc, giảm dần khi gần vật cản
 uint32_t ignoreUntil = 0;
+uint8_t g_obsHits = 0;
 
 float lastError = 0;
 float integral = 0;
@@ -92,6 +90,7 @@ bool wasLost = false;
 // Last PWM values captured from followLine() for telemetry (observation only, no logic change)
 int g_lastPwmL = 0;
 int g_lastPwmR = 0;
+float g_lastDistCm = 999.0f;
 
 volatile RobotState currentState = ROBOT_CALIBRATING; // khởi đầu từ hiệu chuẩn
 
@@ -147,6 +146,8 @@ portMUX_TYPE g_stateMux = portMUX_INITIALIZER_UNLOCKED;
 static RobotState g_pendingState = ROBOT_LINE_FOLLOW; // sentinel: no pending change
 static bool g_stateChangePending = false;
 
+void routeStart();   // định nghĩa trong junction_route.h
+
 // Called from Core 0 (web UI) to request a state change
 void requestStateChange(RobotState newState) {
   portENTER_CRITICAL(&g_stateMux);
@@ -160,6 +161,17 @@ void requestStateChange(RobotState newState) {
 void applyPendingStateChange() {
   portENTER_CRITICAL(&g_stateMux);
   if (g_stateChangePending) {
+    if (g_pendingState == ROBOT_LINE_FOLLOW && currentState != ROBOT_LINE_FOLLOW &&
+        currentState != ROBOT_OBSTACLE_AVOID) {
+      lastLineDirection = 0;
+      lastError = 0;
+      integral = 0;
+      wasLost = false;
+      speedScale = 1.0f;
+      g_obsHits = 0;
+      ignoreUntil = 0;
+      routeStart();   // bắt đầu lượt chạy mới
+    }
     currentState = g_pendingState;
     // Update RGB LED to match new state (same colors as state handlers)
     switch (currentState) {
@@ -411,16 +423,6 @@ void brakeHard() {
 #define DIAG_MAX_MS   2200
 #define TAIL_MS         700    // cũ 350
 
-// THÊM MỚI
-#define SIDE_SEEN_CM     60
-#define LOST_NEED         4
-#define ARC_BACK_SLOW    70
-#define SAFE_SIDE_CM     25
-#define OBS_CM           22
-#define OBS_CONFIRM       3
-#define CURVE_ERR_LIMIT  40    // chỉnh theo thang của lastError
-#define IGNORE_MS       600
-
 void arcTurn(bool toLeft, uint32_t ms) {
   if (toLeft) setMotors(ARC_SLOW, ARC_FAST);   // bánh phải nhanh -> rẽ trái
   else        setMotors(ARC_FAST, ARC_SLOW);
@@ -450,7 +452,7 @@ void avoidObstacle() {
   int clearCnt = 0;
   while (millis() - t0 < OUT_MAX_MS) {
     float d = readDistanceCm(4000);
-    clearCnt = (d > 50) ? clearCnt + 1 : 0;
+    clearCnt = (d > 50 && d < 900) ? clearCnt + 1 : 0;  // bỏ qua giá trị timeout 999cm
     if (millis() - t0 > OUT_MIN_MS && clearCnt >= 2) break;
     delay(10);
   }
@@ -518,6 +520,44 @@ void avoidObstacle() {
   speedScale = 1.0f;
   neopixelWrite(RGB_PIN, 0, 40, 0);
 }
+#include "junction_route.h"   // ngã rẽ + lộ trình + khôi phục mất line
+
+void getRouteCStr(char* out, size_t maxLen) {
+  if (!out || maxLen == 0) return;
+  size_t n = (routeLen < maxLen - 1) ? routeLen : (maxLen - 1);
+  for (size_t i = 0; i < n; i++) {
+    switch (route[i]) {
+      case J_STRAIGHT: out[i] = 'S'; break;
+      case J_LEFT:     out[i] = 'L'; break;
+      case J_RIGHT:    out[i] = 'R'; break;
+      case J_STOP:     out[i] = 'X'; break;
+      default:         out[i] = '?'; break;
+    }
+  }
+  out[n] = '\0';
+}
+
+void setRouteCStr(const char* str) {
+  if (str) loadRoute(str);
+}
+
+static void fillTelemetrySnap(TelemetrySnapshot& snap, uint32_t ts, int32_t pL, int32_t pR, float distCm) {
+  snap.timestampMs = ts;
+  for (int i = 0; i < 5; i++) snap.sensors[i] = sensorValues[i];
+  snap.error = (int32_t)lastError;
+  snap.pwmL = pL;
+  snap.pwmR = pR;
+  snap.distanceCm = distCm;
+  snap.currentState = currentState;
+  snap.sideL = readSide(false);
+  snap.sideR = readSide(true);
+  snap.juncCount = juncCount;
+  snap.routeIdx = routeIdx;
+  snap.routeLen = routeLen;
+  snap.obsHits = g_obsHits;
+  snap.speedScale = speedScale;
+}
+
 // ================================================================
 // 6. CHƯƠNG TRÌNH CHÍNH
 // ================================================================
@@ -537,6 +577,7 @@ void setup() {
   analogWriteFrequency(PWMB_PIN, 20000);
   pinMode(TRIG_PIN, OUTPUT);
   pinMode(ECHO_PIN, INPUT);
+  sideInit();                      // mắt dò line bên trái/phải (GPIO 9, 10)
   ledcAttach(SERVO_PIN, 50, 14);   // core 3.x
   servoWrite(SERVO_CENTER);
   setMotors(0, 0);
@@ -560,8 +601,18 @@ void followLine() {
   // Xe văng hẳn khỏi line ở góc cua gắt
   if (!hasLine) {
     integral = 0;
+    if (!wasLost) {
+      neopixelWrite(RGB_PIN, 40, 0, 0);
+      wasLost = true;
+      if (recoverLine()) {                   // vượt đoạn đứt / quét tìm line, chọn hướng theo mắt bên
+        position = readLinePosition(hasLine);
+        lastError = position;                // tránh cú giật D khi tìm lại được line
+      }
+      if (currentState == ROBOT_STANDBY) return;   // đã dừng vì mất line quá lâu
+    }
+  }
+  if (!hasLine) {
     lastError = (lastLineDirection < 0) ? -2000 : 2000;
-    if (!wasLost) { neopixelWrite(RGB_PIN, 40, 0, 0); wasLost = true; }
     if (lastLineDirection < 0) {
       setMotors(-TURN_SPEED, TURN_SPEED + 40);
     } else {
@@ -570,7 +621,7 @@ void followLine() {
     return;                                  // <-- thiếu dòng này
   }                                          // <-- và dấu đóng này
 
-  if (wasLost) { neopixelWrite(RGB_PIN, 0, 40, 0); wasLost = false; }
+  if (wasLost) { neopixelWrite(RGB_PIN, 0, 40, 0); wasLost = false; lastError = (float)position; }
 
   // PID (mục tiêu position = 0)
   float error = (float)position;
@@ -612,13 +663,8 @@ void handleCalibrate() {
 
   // Gửi telemetry sau khi hiệu chuẩn xong (cảm biến đã có giá trị)
   TelemetrySnapshot snap;
-  snap.timestampMs = millis();
-  for (int i = 0; i < 5; i++) snap.sensors[i] = sensorValues[i];
-  snap.error = (int32_t)lastError;
-  snap.pwmL = 0;
-  snap.pwmR = 0;
-  snap.distanceCm = readDistanceCm(3500);
-  snap.currentState = currentState;
+  g_lastDistCm = readDistanceCm(3500);
+  fillTelemetrySnap(snap, millis(), 0, 0, g_lastDistCm);
   telemetryWriteSnapshot(snap);
   eventLoggerObserve(snap);
   wifi_debugBroadcast(snap);
@@ -641,6 +687,11 @@ void handleStandby() {
 
   // Vòng chờ không chặn: đọc cảm biến + cập nhật telemetry ~20Hz trong khi chờ nút
   while (digitalRead(BTN_MODE_PIN) == HIGH) {
+    applyPendingStateChange();
+    if (currentState != ROBOT_STANDBY) {
+      standbyMsgPrinted = false;
+      return;
+    }
     uint32_t now = millis();
     if (now - lastTelemetryMs >= 50) {          // ~20 Hz
       lastTelemetryMs = now;
@@ -650,16 +701,12 @@ void handleStandby() {
       bool hasLine = false;
       readLinePosition(hasLine);
       float d = readDistanceCm(3500);
+    g_lastDistCm = d;
 
       // Cập nhật TelemetrySnapshot và gửi qua WebSocket
       TelemetrySnapshot snap;
-      snap.timestampMs = now;
-      for (int i = 0; i < 5; i++) snap.sensors[i] = sensorValues[i];
-      snap.error = (int32_t)lastError;
-      snap.pwmL = 0;
-      snap.pwmR = 0;
-      snap.distanceCm = d;
-      snap.currentState = currentState;
+      g_lastDistCm = d;
+      fillTelemetrySnap(snap, now, 0, 0, d);
       telemetryWriteSnapshot(snap);
       eventLoggerObserve(snap);
       wifi_debugBroadcast(snap);
@@ -670,48 +717,63 @@ void handleStandby() {
 
   // LED XANH LÁ: bắt đầu bám line
   neopixelWrite(RGB_PIN, 0, 40, 0);
+  lastLineDirection = 0;
+  lastError = 0;
+  integral = 0;
+  wasLost = false;
+  speedScale = 1.0f;
+  g_obsHits = 0;
+  ignoreUntil = 0;
+  routeStart();                              // reset route/đếm ngã rẽ/đồng hồ chạy
   currentState = ROBOT_LINE_FOLLOW;
   standbyMsgPrinted = false; // reset cho lần sau nếu quay lại STANDBY
 }
 
 void handleLineFollow() {
   static uint32_t lastPing = 0;
-  static uint8_t hits = 0;
 
   if (millis() - lastPing >= 25) {              // cũ 60ms: đo nhanh gấp 2,4 lần
     lastPing = millis();
-    float d = readDistanceCm(3500);             // ~60cm
+    float d = readDistanceCm(3500);
 
-    // Giảm tốc dần từ 60cm xuống OBSTACLE_CM (còn 50% tốc độ)
-    if (d < 60) {
-      speedScale = 0.5f + 0.5f * (d - g_obstacleCm) / (60.0f - g_obstacleCm);
+    // Giảm tốc dần từ SLOW_DOWN_CM (35cm) xuống g_obstacleCm (13cm)
+    if (d < SLOW_DOWN_CM) {
+      float span = max(1.0f, (float)(SLOW_DOWN_CM - g_obstacleCm));
+      speedScale = 0.5f + 0.5f * (d - g_obstacleCm) / span;
       speedScale = constrain(speedScale, 0.5f, 1.0f);
     } else {
       speedScale = 1.0f;
     }
 
-    if (millis() < ignoreUntil) {                 // THÊM: vừa bị loại là nhiễu thì bỏ qua một lúc
-      hits = 0;
+    bool sharpTurn = fabs(lastError) > CURVE_ERR_LIMIT;
+    if (millis() < ignoreUntil || sharpTurn) {  // đang cua gấp hoặc vừa loại nhiễu: xóa bộ đếm
+      g_obsHits = 0;
     } else {
-      if (d < g_obstacleCm) hits++;
-      else if (hits > 0) hits--;
+      if (d < g_obstacleCm) g_obsHits++;
+      else if (g_obsHits > 0) g_obsHits--;
 
-    bool sharpTurn = fabs(lastError) > CURVE_ERR_LIMIT;   // SỬA: cũ 1800
-      bool veryClose = (d < 12) && fabs(lastError) <= 1800; // SỬA: không còn bỏ qua hoàn toàn khi đang cua
-      if ((hits >= OBS_CONFIRM && !sharpTurn) || veryClose) {  // SỬA: cũ hits >= 2
-        hits = 0;
+      bool veryClose = (d < VERY_CLOSE_CM) && (g_obsHits >= 2);
+      if (g_obsHits >= OBS_CONFIRM || veryClose) {
+        g_obsHits = 0;
         Serial.printf(">>> NE VAT CAN d=%.1f\n", d);
         currentState = ROBOT_OBSTACLE_AVOID;
         return;
       }
     }
   }
+
+  if (runStopCheck()) return;                           // điều kiện dừng tùy chỉnh
+  if (junctionDetect()) { handleJunction(); return; }   // ngã rẽ / góc cua gắt (blocking như né vật cản)
+
   followLine();
+  if (!wasLost) errHistPush(lastError);
 }
 
 void handleObstacleAvoid() {
   // Gọi hàm né vật cản gốc (blocking, giữ nguyên 100% logic)
   avoidObstacle();
+  g_obsHits = 0;
+  juncCooldownUntil = millis() + JUNC_COOLDOWN_MS; // tránh mắt bên quẹt line khi nhập lại bị nhận nhầm ngã rẽ
   currentState = ROBOT_LINE_FOLLOW;
 }
 
@@ -741,12 +803,7 @@ void loop() {
   // Reads telemetry, detects maneuvers, pushes to RAM ring buffer.
   // Does NOT mutate any control variables.
   TelemetrySnapshot snap;
-  snap.timestampMs = millis();
-  for (int i = 0; i < 5; i++) snap.sensors[i] = sensorValues[i];
-  snap.error = (int32_t)lastError;
-  snap.pwmL = g_lastPwmL;
-  snap.pwmR = g_lastPwmR;
-  snap.currentState = currentState;
+  fillTelemetrySnap(snap, millis(), g_lastPwmL, g_lastPwmR, g_lastDistCm);
   telemetryWriteSnapshot(snap);
   eventLoggerObserve(snap);
   wifi_debugBroadcast(snap);

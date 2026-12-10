@@ -26,7 +26,9 @@ enum DriveEvent {
   EVENT_CROSSROAD,
   EVENT_LINE_LOST,
   EVENT_AVOID_START,
-  EVENT_AVOID_END
+  EVENT_AVOID_END,
+  EVENT_JUNC_DETECTED,
+  EVENT_ROUTE_STOP
 };
 
 // Thread-safe telemetry snapshot for Core 1 -> Core 0 sharing.
@@ -39,10 +41,20 @@ struct TelemetrySnapshot {
   float distanceCm = 999.0f;                // ultrasonic distance (cm)
   RobotState currentState = ROBOT_STANDBY;
   DriveEvent lastEvent = EVENT_NONE;
+  uint32_t eventSeq = 0;                    // monotonic counter for Web UI log box
   uint32_t timestampMs = 0;
+
+  // Extended telemetry for junction_route & obstacle tuning
+  bool sideL = false;
+  bool sideR = false;
+  uint8_t juncCount = 0;
+  uint8_t routeIdx = 0;
+  uint8_t routeLen = 0;
+  uint8_t obsHits = 0;
+  float speedScale = 1.0f;
 };
 
-// Log entry pushed into the RAM ring buffer, flushed to LittleFS by Core 0.
+// Log entry pushed into the RAM ring buffer (Core 1 writer, Core 0 reader).
 struct LogEntry {
   uint32_t timestampMs = 0;
   DriveEvent event = EVENT_NONE;
@@ -50,25 +62,22 @@ struct LogEntry {
   int32_t pwmL = 0;
   int32_t pwmR = 0;
   uint16_t sensors[5] = {0, 0, 0, 0, 0};
+  uint8_t sideL = 0;
+  uint8_t sideR = 0;
+  uint8_t juncCount = 0;
 };
 
-// Ring buffer capacity (fixed size, in RAM — 512 entries ~ 10KB)
+// Ring buffer capacity (fixed size, in RAM — 512 entries)
 const size_t RING_BUFFER_SIZE = 512;
-
-// Max log entries retained (no flash rotation needed — pure RAM)
 const size_t MAX_LOG_ENTRIES = 512;
-
-// Flush interval kept for API compatibility (no-op in pure RAM mode)
 const uint32_t FLUSH_INTERVAL_MS = 500;
 
 // Shared telemetry (written by Core 1, read by Core 0)
 extern TelemetrySnapshot g_telemetry;
 extern portMUX_TYPE g_telemetryMux;
 
-// Read a consistent telemetry snapshot (safe for Core 0 callers)
+// Read/write consistent telemetry snapshot
 TelemetrySnapshot telemetryReadSnapshot();
-
-// Write a consistent telemetry snapshot (safe for Core 1 callers)
 void telemetryWriteSnapshot(const TelemetrySnapshot& snap);
 
 // Ring buffer accessors (Core 1 writer, Core 0 reader)

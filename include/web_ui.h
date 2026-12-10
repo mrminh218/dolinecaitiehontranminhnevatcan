@@ -14,6 +14,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   h3{margin:0 0 10px;font-size:16px;color:#4fc3f7}
   .row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center}
   .stat{background:#2a2a2a;padding:6px 10px;border-radius:4px;font-size:13px}
+  .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#555;margin-left:4px;vertical-align:middle}
+  .dot.on{background:#00e676;box-shadow:0 0 6px #00e676}
   .bars{display:flex;gap:8px;height:80px;align-items:flex-end;background:#181818;padding:8px;border-radius:4px}
   .bar-wrap{flex:1;display:flex;flex-direction:column;align-items:center;height:100%;justify-content:flex-end}
   .bar{width:100%;background:#00e676;transition:height 0.06s}
@@ -22,7 +24,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
   button{background:#0288d1;color:#fff;border:none;padding:7px 12px;border-radius:4px;cursor:pointer;font-weight:bold}
   button:active{opacity:0.8}
   .btn-warn{background:#f57c00} .btn-ok{background:#388e3c} .btn-del{background:#d32f2f}
-  #logBox{height:110px;overflow-y:auto;background:#111;font-family:monospace;font-size:12px;padding:6px;border-radius:4px;color:#a5d6a7}
+  #logBox{height:120px;overflow-y:auto;background:#111;font-family:monospace;font-size:12px;padding:6px;border-radius:4px;color:#a5d6a7}
 </style>
 </head>
 <body>
@@ -32,7 +34,9 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     <div class="stat">State: <b id="stVal">-</b></div>
     <div class="stat">Error: <b id="errVal">0</b></div>
     <div class="stat">PWM: <b id="pwmVal">0 / 0</b></div>
-    <div class="stat">Dist: <b id="distVal">0</b> cm</div>
+    <div class="stat">Dist: <b id="distVal">0</b> cm (hits:<b id="ohVal">0</b>, scale:<b id="scVal">1.0</b>)</div>
+    <div class="stat">Side: L<span id="dotL" class="dot"></span> R<span id="dotR" class="dot"></span></div>
+    <div class="stat">Junc: <b id="jcVal">0</b> (Route <b id="rtVal">0/0</b>)</div>
   </div>
   <div class="bars">
     <div class="bar-wrap"><div class="bar" id="b0" style="height:0%"></div><div class="bar-lbl" id="v0">0</div></div>
@@ -45,11 +49,13 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 </div>
 
 <div class="card">
-  <h3>2. State & PID Tuning</h3>
+  <h3>2. State, Route &amp; PID Tuning</h3>
   <div class="row">
-    <button class="btn-warn" onclick="setState(1)">STANDBY</button>
-    <button onclick="setState(0)">CALIBRATE</button>
+    <button class="btn-warn" onclick="setState(0)">STANDBY</button>
+    <button onclick="setState(1)">CALIBRATE</button>
     <button class="btn-ok" onclick="setState(2)">LINE FOLLOW</button>
+    <label style="margin-left:8px">Route <input id="inRoute" type="text" style="width:90px;text-transform:uppercase" placeholder="SLRX"></label>
+    <button onclick="applyRoute()">Set Route</button>
   </div>
   <div class="row">
     <label>Kp <input id="inKp" type="number" step="0.01"></label>
@@ -75,9 +81,9 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 </div>
 
 <script>
-const STATES = ['CALIBRATE','STANDBY','LINE_FOLLOW','OBSTACLE_AVOID'];
-const EVENTS = ['NONE','TURN_LEFT','TURN_RIGHT','JUNCTION_T','CROSSROAD','LINE_LOST','AVOID_START','AVOID_END'];
-let lastEv = 0;
+const STATES = ['STANDBY','CALIBRATE','LINE_FOLLOW','OBSTACLE_AVOID'];
+const EVENTS = ['NONE','TURN_LEFT','TURN_RIGHT','JUNCTION_T','CROSSROAD','LINE_LOST','AVOID_START','AVOID_END','JUNC_DETECTED','ROUTE_STOP'];
+let lastSeq = 0;
 
 function connectWs(){
   const ws = new WebSocket('ws://' + location.host + '/ws');
@@ -85,18 +91,24 @@ function connectWs(){
   ws.onclose = () => { document.getElementById('wsBadge').textContent='(Disconnected)'; document.getElementById('wsBadge').style.color='#ff5252'; setTimeout(connectWs,1500); };
   ws.onmessage = (e) => {
     const d = JSON.parse(e.data);
-    document.getElementById('stVal').textContent = STATES[d.st] || d.st;
+    document.getElementById('stVal').textContent = STATES[d.st] ?? d.st;
     document.getElementById('errVal').textContent = d.err;
     document.getElementById('pwmVal').textContent = d.pL + ' / ' + d.pR;
-    document.getElementById('distVal').textContent = d.dist;
+    document.getElementById('distVal').textContent = (d.dist !== undefined) ? Number(d.dist).toFixed(1) : '-';
+    document.getElementById('ohVal').textContent = d.oh ?? 0;
+    document.getElementById('scVal').textContent = (d.sc !== undefined) ? Number(d.sc).toFixed(2) : '1.00';
+    document.getElementById('dotL').className = 'dot' + (d.sL ? ' on' : '');
+    document.getElementById('dotR').className = 'dot' + (d.sR ? ' on' : '');
+    document.getElementById('jcVal').textContent = d.jc ?? 0;
+    document.getElementById('rtVal').textContent = (d.ri ?? 0) + '/' + (d.rl ?? 0);
     if(d.s) d.s.forEach((v,i)=>{
       document.getElementById('b'+i).style.height = Math.min(100, Math.round(v/10))+'%';
       document.getElementById('v'+i).textContent = v;
     });
-    if(d.ev && d.ev !== lastEv){
-      lastEv = d.ev;
+    if(d.ev && d.evSeq && d.evSeq !== lastSeq){
+      lastSeq = d.evSeq;
       const box = document.getElementById('logBox');
-      box.innerHTML += `[${(d.ts/1000).toFixed(2)}s] ${EVENTS[d.ev] || d.ev}<br>`;
+      box.innerHTML += `[${(d.ts/1000).toFixed(2)}s] ${EVENTS[d.ev] || d.ev} (jc=${d.jc ?? 0}, err=${d.err})<br>`;
       box.scrollTop = box.scrollHeight;
     }
   };
@@ -110,6 +122,7 @@ function loadParams(){
     document.getElementById('inBase').value = d.baseSpeed;
     document.getElementById('inObs').value = d.obstacleCm;
     document.getElementById('inThr').value = d.lineThreshold;
+    if(d.route !== undefined) document.getElementById('inRoute').value = d.route;
   });
 }
 
@@ -123,6 +136,11 @@ function applyParams(){
     lineThreshold: document.getElementById('inThr').value
   });
   fetch('/api/params', {method:'POST', body}).then(r=>r.text()).then(t=>document.getElementById('msg').textContent=t);
+}
+
+function applyRoute(){
+  const body = new URLSearchParams({ route: document.getElementById('inRoute').value });
+  fetch('/api/route', {method:'POST', body}).then(r=>r.text()).then(t=>document.getElementById('msg').textContent=t);
 }
 
 function saveParams(){

@@ -5,12 +5,18 @@
 #include <ESPAsyncWebServer.h>
 #include <ArduinoJson.h>
 
-// Extern variables from main.cpp (update names if your main.cpp differs)
+// Extern variables & functions from main.cpp (khớp chính xác kiểu dữ liệu)
 extern volatile float Kp, Ki, Kd;
 extern volatile int BASE_SPEED;
-extern volatile int LINE_THRESHOLD;
-extern volatile float g_obstacleCm;
+extern volatile uint16_t LINE_THRESHOLD;
+extern volatile int g_obstacleCm;
 extern volatile RobotState currentState;
+
+extern void recalcDerivedParams();
+extern void nvsSaveParams();
+extern void requestStateChange(RobotState newState);
+extern void getRouteCStr(char* out, size_t maxLen);
+extern void setRouteCStr(const char* s);
 
 static AsyncWebServer server(80);
 static AsyncWebSocket ws("/ws");
@@ -24,8 +30,9 @@ void wifi_debugBroadcast(const TelemetrySnapshot& snap) {
 }
 
 static void wifiDebugTask(void* pvParameters) {
+    (void)pvParameters;
     JsonDocument doc;
-    char jsonBuf[256];
+    char jsonBuf[384];
 
     for (;;) {
         ws.cleanupClients();
@@ -44,6 +51,14 @@ static void wifiDebugTask(void* pvParameters) {
             doc["pR"] = snap.pwmR;
             doc["dist"] = snap.distanceCm;
             doc["ev"] = (int)snap.lastEvent;
+            doc["evSeq"] = snap.eventSeq;
+            doc["sL"] = snap.sideL ? 1 : 0;
+            doc["sR"] = snap.sideR ? 1 : 0;
+            doc["jc"] = snap.juncCount;
+            doc["ri"] = snap.routeIdx;
+            doc["rl"] = snap.routeLen;
+            doc["oh"] = snap.obsHits;
+            doc["sc"] = snap.speedScale;
             JsonArray arr = doc["s"].to<JsonArray>();
             for (int i = 0; i < 5; i++) arr.add(snap.sensors[i]);
 
@@ -61,7 +76,7 @@ void wifi_debugInit() {
     Serial.print("WiFi AP started: IP=");
     Serial.println(WiFi.softAPIP());
 
-    ws.onEvent([](AsyncWebSocket* server, AsyncWebSocketClient* client, AwsEventType type, void* arg, uint8_t* data, size_t len) {
+    ws.onEvent([](AsyncWebSocket* /*server*/, AsyncWebSocketClient* client, AwsEventType type, void* /*arg*/, uint8_t* /*data*/, size_t /*len*/) {
         if (type == WS_EVT_CONNECT) Serial.printf("WS client #%lu connected\n", (unsigned long)client->id());
     });
     server.addHandler(&ws);
@@ -78,6 +93,9 @@ void wifi_debugInit() {
         doc["baseSpeed"] = BASE_SPEED;
         doc["obstacleCm"] = g_obstacleCm;
         doc["lineThreshold"] = LINE_THRESHOLD;
+        char routeBuf[40];
+        getRouteCStr(routeBuf, sizeof(routeBuf));
+        doc["route"] = routeBuf;
         String out;
         serializeJson(doc, out);
         req->send(200, "application/json", out);
@@ -88,11 +106,24 @@ void wifi_debugInit() {
         if (req->hasParam("Ki", true)) Ki = req->getParam("Ki", true)->value().toFloat();
         if (req->hasParam("Kd", true)) Kd = req->getParam("Kd", true)->value().toFloat();
         if (req->hasParam("baseSpeed", true)) BASE_SPEED = req->getParam("baseSpeed", true)->value().toInt();
-        if (req->hasParam("obstacleCm", true)) g_obstacleCm = req->getParam("obstacleCm", true)->value().toFloat();
-        if (req->hasParam("lineThreshold", true)) LINE_THRESHOLD = req->getParam("lineThreshold", true)->value().toInt();
+        if (req->hasParam("obstacleCm", true)) g_obstacleCm = req->getParam("obstacleCm", true)->value().toInt();
+        if (req->hasParam("lineThreshold", true)) LINE_THRESHOLD = (uint16_t)req->getParam("lineThreshold", true)->value().toInt();
         recalcDerivedParams();
         Serial.println("[Web] Parameters applied");
         req->send(200, "text/plain", "Applied to RAM");
+    });
+
+    server.on("/api/route", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (req->hasParam("route", true)) {
+            String r = req->getParam("route", true)->value();
+            setRouteCStr(r.c_str());
+            char routeBuf[40];
+            getRouteCStr(routeBuf, sizeof(routeBuf));
+            Serial.printf("[Web] Route set: %s\n", routeBuf);
+            req->send(200, "text/plain", String("Route: ") + routeBuf);
+        } else {
+            req->send(400, "text/plain", "Missing route");
+        }
     });
 
     server.on("/api/params/save", HTTP_POST, [](AsyncWebServerRequest* req) {
@@ -104,44 +135,29 @@ void wifi_debugInit() {
     server.on("/api/state", HTTP_POST, [](AsyncWebServerRequest* req) {
         if (req->hasParam("state", true)) {
             int st = req->getParam("state", true)->value().toInt();
-            currentState = (RobotState)st;
-            Serial.printf("[Web] State changed to %d\n", st);
+            if (st >= ROBOT_STANDBY && st <= ROBOT_OBSTACLE_AVOID) {
+                requestStateChange((RobotState)st);
+                Serial.printf("[Web] State requested: %d\n", st);
+            }
         }
         req->send(200, "text/plain", "OK");
     });
 
     server.on("/api/logs/download", HTTP_GET, [](AsyncWebServerRequest* req) {
         AsyncResponseStream* res = req->beginResponseStream("text/csv");
-server.on("/api/logs/download", HTTP_GET, [](AsyncWebServerRequest* req) {
-        AsyncResponseStream* res = req->beginResponseStream("text/csv");
         res->addHeader("Content-Disposition", "attachment; filename=logs.csv");
-        res->println("timestamp_ms,event,error,pwmL,pwmR,s0,s1,s2,s3,s4");
+        res->println("timestamp_ms,event,error,pwmL,pwmR,s0,s1,s2,s3,s4,sideL,sideR,juncCount");
         size_t count = ringBufferCount();
         if (count > 0) {
             LogEntry* buf = new LogEntry[count];
             ringBufferCopyEntries(buf, count);
             for (size_t i = 0; i < count; i++) {
-                res->printf("%lu,%d,%d,%d,%d,%u,%u,%u,%u,%u\n",
+                res->printf("%lu,%d,%ld,%ld,%ld,%u,%u,%u,%u,%u,%u,%u,%u\n",
                     (unsigned long)buf[i].timestampMs, (int)buf[i].event,
-                    buf[i].error, buf[i].pwmL, buf[i].pwmR,
+                    (long)buf[i].error, (long)buf[i].pwmL, (long)buf[i].pwmR,
                     buf[i].sensors[0], buf[i].sensors[1], buf[i].sensors[2],
-                    buf[i].sensors[3], buf[i].sensors[4]);
-            }
-            delete[] buf;
-        }
-        req->send(res);
-    });
-        res->addHeader("Content-Disposition", "attachment; filename=logs.csv");
-        res->println("timestamp_ms,event,error,pwmL,pwmR,s0,s1,s2,s3,s4");
-        size_t count = ringBufferCount();
-        if (count > 0) {
-            LogEntry* buf = new LogEntry[count];
-            ringBufferCopyEntries(buf, count);
-            for (size_t i = 0; i < count; i++) {
-                res->printf("%lu,%d,%d,%d,%d,%u,%u,%u,%u,%u\n",
-                    (unsigned long)buf[i].timestampMs, (int)buf[i].event,
-                    buf[i].error, buf[i].pwmL, buf[i].pwmR,
-                    buf[i].sensors[0], buf[i].sensors[1], buf[i].sensors[2], buf[i].sensors[3], buf[i].sensors[4]);
+                    buf[i].sensors[3], buf[i].sensors[4],
+                    buf[i].sideL, buf[i].sideR, buf[i].juncCount);
             }
             delete[] buf;
         }

@@ -24,6 +24,7 @@ bool SWAP_SIDE_SENSORS = false;   // đổi nếu gắn nhầm trái/phải
 #define JUNC_MAX_ERR      1500    // |lastError| lớn hơn mức này thì bỏ qua (chống nhiễu)
 #define JUNC_CREEP_MS      120    // nhích từ lúc phanh đến khi trục bánh trùng tâm ngã rẽ (PHẢI CHỈNH)
 #define JUNC_CLEAR_MAX_MS  400    // đi thẳng qua ngã rẽ tối đa
+#define JUNC_TURN_MIN_MS    70    // thời gian xoay tối thiểu để rời hẳn line cũ trước khi bắt line mới
 #define JUNC_TURN_MAX_MS  1500    // xoay tối đa trước khi bỏ cuộc
 #define GAP_STRAIGHT_MS    130    // mất line: đi thẳng vượt đoạn đứt trước khi quay tìm
 #define SEARCH_MAX_MS     1800    // tổng thời gian tìm line trước khi bỏ cuộc
@@ -49,6 +50,18 @@ uint32_t runStartMs = 0;
 uint32_t juncCooldownUntil = 0;
 bool     juncArmed = true;
 
+// Trạng thái nội bộ của junctionDetect() (tách ra ngoài để reset sạch mỗi lượt chạy)
+uint32_t juncSince = 0;
+uint32_t juncClearSince = 0;
+bool     juncSinceActive = false;
+bool     juncClearActive = false;
+
+// Lịch sử error để đoán hướng khi mất line
+float errHist[8] = {0};
+uint8_t errHistIdx = 0;
+void errHistPush(float e) { errHist[errHistIdx++ & 7] = e; }
+float errTrend() { float s = 0; for (int i = 0; i < 8; i++) s += errHist[i]; return s; }
+
 // Nạp route từ chuỗi: S thẳng, L trái, R phải, X dừng. Ví dụ loadRoute("SLRX");
 void loadRoute(const char* s) {
   routeLen = 0;
@@ -71,6 +84,12 @@ void routeStart() {
   runStartMs = millis();
   juncCooldownUntil = 0;
   juncArmed = true;
+  juncSince = 0;
+  juncClearSince = 0;
+  juncSinceActive = false;
+  juncClearActive = false;
+  for (int i = 0; i < 8; i++) errHist[i] = 0;
+  errHistIdx = 0;
 }
 
 // ---------------- 5. HÀM PHỤ ----------------
@@ -109,33 +128,26 @@ bool runStopCheck() {
   return false;
 }
 
-// Lịch sử error để đoán hướng khi mất line
-float errHist[8] = {0};
-uint8_t errHistIdx = 0;
-void errHistPush(float e) { errHist[errHistIdx++ & 7] = e; }
-float errTrend() { float s = 0; for (int i = 0; i < 8; i++) s += errHist[i]; return s; }
-
 // ---------------- 6. PHÁT HIỆN NGÃ RẼ ----------------
 // Gọi mỗi vòng trong handleLineFollow(), SAU khối né vật cản, TRƯỚC followLine()
 bool junctionDetect() {
-  static uint32_t since = 0, clearSince = 0;
   if (!JUNCTION_ENABLED) return false;
   bool l = readSide(false), r = readSide(true);
 
   if (!l && !r) {                                   // cả hai bên trống
-    since = 0;
-    if (!clearSince) clearSince = millis();
-    else if (millis() - clearSince >= JUNC_REARM_MS) juncArmed = true;
+    juncSinceActive = false;
+    if (!juncClearActive) { juncClearSince = millis(); juncClearActive = true; }
+    else if (millis() - juncClearSince >= JUNC_REARM_MS) juncArmed = true;
     return false;
   }
-  clearSince = 0;
+  juncClearActive = false;
   if (!juncArmed || millis() < juncCooldownUntil || fabs(lastError) > JUNC_MAX_ERR) {
-    since = 0;
+    juncSinceActive = false;
     return false;
   }
-  if (!since) since = millis();
-  if (millis() - since >= JUNC_CONFIRM_MS) {
-    since = 0;
+  if (!juncSinceActive) { juncSince = millis(); juncSinceActive = true; }
+  if (millis() - juncSince >= JUNC_CONFIRM_MS) {
+    juncSinceActive = false;
     juncArmed = false;                              // khóa đến khi cả 2 bên trống
     return true;
   }
@@ -147,9 +159,9 @@ bool spinToLine(bool left) {
   bool h = false;
   setMotors(left ? -TURN_SPEED : TURN_SPEED, left ? TURN_SPEED : -TURN_SPEED);
   uint32_t t0 = millis();
-  while (millis() - t0 < JUNC_TURN_MAX_MS) {        // pha 1: rời line đang đứng
+  while (millis() - t0 < JUNC_TURN_MAX_MS) {        // pha 1: rời hẳn line cũ (ít nhất JUNC_TURN_MIN_MS)
     readLinePosition(h);
-    if (sensorValues[2] < JUNC_HI) break;
+    if (millis() - t0 >= JUNC_TURN_MIN_MS && sensorValues[2] < JUNC_HI) break;
   }
   uint8_t ok = 0;
   while (millis() - t0 < JUNC_TURN_MAX_MS) {        // pha 2: bắt line mới (2 lần liên tiếp)
@@ -165,7 +177,8 @@ bool spinToLine(bool left) {
 void handleJunction() {
   bool h = false;
   bool seenL = readSide(false), seenR = readSide(true);
-  bool boxAll = true;
+  uint16_t creepSamples = 0;
+  uint16_t boxHits = 0;
 
   brakeHard();
   setMotors(WALL_SPEED, WALL_SPEED);                // nhích thẳng, KHÔNG dùng PID (tránh bị kéo vào nhánh)
@@ -175,13 +188,16 @@ void handleJunction() {
     bool l = readSide(false), r = readSide(true);
     seenL |= l;
     seenR |= r;
-    if (!(l && r && allMainBlack())) boxAll = false;
+    creepSamples++;
+    if (l && r && allMainBlack()) boxHits++;
   }
   setMotors(0, 0);
   delay(40);
   readLinePosition(h);
   bool seenS = straightSeen();
 
+  // Ô đen đích: đạt >= 70% mẫu đen đặc cả 7 mắt trong pha nhích (chịu được sai lệch ở mép vào, không nhầm vạch ngang ngã tư)
+  bool boxAll = (creepSamples > 0) && ((uint32_t)boxHits * 10 >= (uint32_t)creepSamples * 7);
   if (boxAll && STOP_ON_BLACK_BOX) { finishRun("o den dich"); return; }
 
   if (!seenL && !seenR) {                           // nhiễu thoáng qua

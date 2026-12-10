@@ -22,7 +22,6 @@ void telemetryWriteSnapshot(const TelemetrySnapshot& snap) {
 
 // ================================================================
 // Pure RAM Ring Buffer (512 slots) — Core 1 writer, Core 0 reader
-// No Flash I/O whatsoever. Safe for real-time control loop.
 // ================================================================
 static LogEntry g_ringBuffer[RING_BUFFER_SIZE];
 static size_t g_ringWriteIdx = 0;
@@ -41,6 +40,7 @@ void eventLoggerPush(const LogEntry& entry) {
   }
   portEXIT_CRITICAL(&g_ringMux);
 }
+
 // ================================================================
 // Maneuver detection state (persists across observer calls)
 // ================================================================
@@ -51,12 +51,16 @@ static bool g_junctionActive = false;
 static uint32_t g_lastEventMs = 0;
 static bool g_wasLineLost = false;
 static bool g_wasAvoiding = false;
+static uint8_t g_prevJuncCount = 0;
+static RobotState g_prevState = ROBOT_CALIBRATING;
+static DriveEvent g_latestEvent = EVENT_NONE;
+static uint32_t g_eventSeq = 0;
 
 static const uint16_t kLineThreshold = 300;
 static const int32_t  kSharpTurnError = 1800;
 static const uint32_t kTurnSustainMs = 80;
 static const uint32_t kJunctionSustainMs = 40;
-static const uint32_t kDebounceMs = 300;
+static const uint32_t kDebounceMs = 250;
 
 static uint8_t countSensorsAbove(const uint16_t* sensors, uint16_t threshold) {
   uint8_t c = 0;
@@ -77,11 +81,16 @@ static void pushEvent(uint32_t now, DriveEvent ev, const TelemetrySnapshot& snap
   entry.pwmL = snap.pwmL;
   entry.pwmR = snap.pwmR;
   for (int i = 0; i < 5; i++) entry.sensors[i] = snap.sensors[i];
+  entry.sideL = snap.sideL ? 1 : 0;
+  entry.sideR = snap.sideR ? 1 : 0;
+  entry.juncCount = snap.juncCount;
   eventLoggerPush(entry);
   g_lastEventMs = now;
+  g_latestEvent = ev;
+  g_eventSeq++;
 }
 
-void eventLoggerObserve(const TelemetrySnapshot& snap) {
+void eventLoggerObserve(TelemetrySnapshot& snap) {
   const uint32_t now = snap.timestampMs;
   const uint16_t* sensors = snap.sensors;
   const int32_t error = snap.error;
@@ -89,9 +98,24 @@ void eventLoggerObserve(const TelemetrySnapshot& snap) {
 
   bool debounceOk = ((now - g_lastEventMs) >= kDebounceMs) || (g_lastEventMs == 0);
 
+  // ---- JUNCTION COUNTED BY junction_route.h ----
+  if (snap.juncCount > g_prevJuncCount) {
+    g_prevJuncCount = snap.juncCount;
+    pushEvent(now, EVENT_JUNC_DETECTED, snap);
+  } else if (snap.juncCount < g_prevJuncCount) {
+    // routeStart() reset juncCount ve 0
+    g_prevJuncCount = snap.juncCount;
+  }
+
+  // ---- ROUTE STOP (LINE_FOLLOW -> STANDBY) ----
+  if (g_prevState == ROBOT_LINE_FOLLOW && state == ROBOT_STANDBY) {
+    pushEvent(now, EVENT_ROUTE_STOP, snap);
+  }
+  g_prevState = state;
+
   // ---- LINE_LOST ----
   bool hasLine = anySensorAbove(sensors, kLineThreshold);
-  if (!hasLine && !g_wasLineLost) {
+  if (state == ROBOT_LINE_FOLLOW && !hasLine && !g_wasLineLost) {
     g_wasLineLost = true;
     if (debounceOk) pushEvent(now, EVENT_LINE_LOST, snap);
   } else if (hasLine && g_wasLineLost) {
@@ -101,7 +125,7 @@ void eventLoggerObserve(const TelemetrySnapshot& snap) {
   // ---- TURN_LEFT / TURN_RIGHT ----
   bool outerTriggered = (sensors[0] > kLineThreshold) || (sensors[4] > kLineThreshold);
   bool sharpTurn = (error > kSharpTurnError) || (error < -kSharpTurnError);
-  bool turnCondition = outerTriggered && sharpTurn;
+  bool turnCondition = (state == ROBOT_LINE_FOLLOW) && outerTriggered && sharpTurn;
 
   if (turnCondition && !g_turnActive) {
     g_turnActive = true;
@@ -121,9 +145,9 @@ void eventLoggerObserve(const TelemetrySnapshot& snap) {
     }
   }
 
-  // ---- JUNCTION_T / CROSSROAD ----
+  // ---- JUNCTION_T / CROSSROAD (main sensors + side sensors) ----
   uint8_t activeCount = countSensorsAbove(sensors, kLineThreshold);
-  bool junctionCondition = (activeCount >= 3);
+  bool junctionCondition = (state == ROBOT_LINE_FOLLOW) && (activeCount >= 3 || snap.sideL || snap.sideR);
 
   if (junctionCondition && !g_junctionActive) {
     g_junctionActive = true;
@@ -135,7 +159,7 @@ void eventLoggerObserve(const TelemetrySnapshot& snap) {
       g_junctionStartMs = 0;
     } else if (now - g_junctionStartMs >= kJunctionSustainMs) {
       if (debounceOk) {
-        DriveEvent ev = (activeCount >= 4) ? EVENT_CROSSROAD : EVENT_JUNCTION_T;
+        DriveEvent ev = (activeCount >= 4 || (snap.sideL && snap.sideR)) ? EVENT_CROSSROAD : EVENT_JUNCTION_T;
         pushEvent(now, ev, snap);
       }
       g_junctionActive = false;
@@ -143,15 +167,18 @@ void eventLoggerObserve(const TelemetrySnapshot& snap) {
     }
   }
 
-  // ---- AVOID_START / AVOID_END (state transitions) ----
+  // ---- AVOID_START / AVOID_END ----
   bool isAvoiding = (state == ROBOT_OBSTACLE_AVOID);
   if (isAvoiding && !g_wasAvoiding) {
     g_wasAvoiding = true;
-    if (debounceOk) pushEvent(now, EVENT_AVOID_START, snap);
+    pushEvent(now, EVENT_AVOID_START, snap);
   } else if (!isAvoiding && g_wasAvoiding) {
     g_wasAvoiding = false;
-    if (debounceOk) pushEvent(now, EVENT_AVOID_END, snap);
+    pushEvent(now, EVENT_AVOID_END, snap);
   }
+
+  snap.lastEvent = g_latestEvent;
+  snap.eventSeq = g_eventSeq;
 }
 
 size_t ringBufferCount() {
@@ -178,9 +205,6 @@ void ringBufferClear() {
   portEXIT_CRITICAL(&g_ringMux);
 }
 
-// ================================================================
-// Event Logger Init — no Flash, no LittleFS
-// ================================================================
 void eventLoggerInit() {
   // Ring buffer is statically allocated in RAM; nothing to mount.
 }
