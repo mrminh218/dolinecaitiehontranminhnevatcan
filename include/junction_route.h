@@ -18,7 +18,7 @@ bool SWAP_SIDE_SENSORS = false;   // đổi nếu gắn nhầm trái/phải
 // ---------------- 2. THÔNG SỐ ----------------
 #define JUNC_HI            600    // mắt chính "chắc chắn là vạch" (nền trắng thật < 120)
 #define BOX_HI             850    // mắt chính coi là đen đặc (ô đích)
-#define JUNC_CONFIRM_MS      8    // mắt bên phải sáng liên tục ngần này ms
+#define JUNC_CONFIRM_MS     18    // mắt bên phải sáng liên tục ngần này ms
 #define JUNC_REARM_MS       30    // cả 2 mắt bên tắt liên tục ngần này ms mới bắt ngã rẽ tiếp
 #define JUNC_COOLDOWN_MS   300
 #define JUNC_MAX_ERR      1500    // |lastError| lớn hơn mức này thì bỏ qua (chống nhiễu)
@@ -108,6 +108,11 @@ bool straightSeen() {
   return sensorValues[1] >= JUNC_HI || sensorValues[2] >= JUNC_HI || sensorValues[3] >= JUNC_HI;
 }
 
+bool anyMainLine() {
+  for (int i = 0; i < 5; i++) if (sensorValues[i] >= JUNC_HI) return true;
+  return false;
+}
+
 bool allMainBlack() {
   for (int i = 0; i < 5; i++) if (sensorValues[i] < BOX_HI) return false;
   return true;
@@ -195,6 +200,7 @@ void handleJunction() {
   delay(40);
   readLinePosition(h);
   bool seenS = straightSeen();
+  bool hasAnyLine = anyMainLine();
 
   // Ô đen đích: đạt >= 70% mẫu đen đặc cả 7 mắt trong pha nhích (chịu được sai lệch ở mép vào, không nhầm vạch ngang ngã tư)
   bool boxAll = (creepSamples > 0) && ((uint32_t)boxHits * 10 >= (uint32_t)creepSamples * 7);
@@ -207,15 +213,15 @@ void handleJunction() {
   }
 
   juncCount++;
-  bool corner = !seenS && (seenL != seenR);         // góc cua gắt: không tốn bước route
+  bool corner = !hasAnyLine && (seenL != seenR);    // chỉ coi là cua gắt nếu cả 5 mắt chính đều rời line thẳng
   JuncAction act;
   if (corner)                    act = seenL ? J_LEFT : J_RIGHT;
   else if (routeIdx < routeLen)  act = route[routeIdx++];
   else                           act = STOP_AT_ROUTE_END ? J_STOP : (seenS ? J_STRAIGHT : J_STOP);
 
-  bool ok = (act == J_STOP) || (act == J_STRAIGHT && seenS) ||
+  bool ok = (act == J_STOP) || (act == J_STRAIGHT && (seenS || hasAnyLine)) ||
             (act == J_LEFT && seenL) || (act == J_RIGHT && seenR);
-  if (!ok) act = (!ROUTE_MISMATCH_STOP && seenS) ? J_STRAIGHT : J_STOP;
+  if (!ok) act = (!ROUTE_MISMATCH_STOP && (seenS || hasAnyLine)) ? J_STRAIGHT : J_STOP;
 
   Serial.printf("JUNC #%u L=%d R=%d S=%d corner=%d -> act=%d (routeIdx=%u)\n",
                 juncCount, seenL, seenR, seenS, corner, (int)act, routeIdx);

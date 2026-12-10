@@ -30,10 +30,8 @@ const uint8_t SENSOR_PINS[5] = {4, 5, 6, 7, 8};
 #define LOST_NEED         4   // thay số 2 cứng trong bước 2
 #define OBS_CONFIRM       3   // số lần đo liên tiếp
 #define IGNORE_MS       600
-#define CURVE_ERR_LIMIT 700   // thu hẹp ngưỡng coi là chạy thẳng (cũ 800)
-#define OBSTACLE_CM     13    // giảm khoảng cách né vật cản (cũ 18cm)
-#define SLOW_DOWN_CM    35    // chỉ bắt đầu giảm tốc khi vật cách < 35cm (cũ 60cm)
-#define VERY_CLOSE_CM    8    // ngưỡng cực gần cần >= 2 lần đo xác nhận (cũ 12cm)
+#define CURVE_ERR_LIMIT 800   // lastError thang ±2000, chỉnh theo thực tế
+#define OBSTACLE_CM     18 // gặp vật gần hơn mức này thì né
 volatile int g_obstacleCm = OBSTACLE_CM; // mutable copy for remote tuning (Core 0 <-> Core 1)
 #define WALL_TARGET_CM  10   // khoảng cách giữ với vật khi đi vòng
 #define WALL_SPEED      105
@@ -452,7 +450,7 @@ void avoidObstacle() {
   int clearCnt = 0;
   while (millis() - t0 < OUT_MAX_MS) {
     float d = readDistanceCm(4000);
-    clearCnt = (d > 50 && d < 900) ? clearCnt + 1 : 0;  // bỏ qua giá trị timeout 999cm
+    clearCnt = (d > 50) ? clearCnt + 1 : 0;
     if (millis() - t0 > OUT_MIN_MS && clearCnt >= 2) break;
     delay(10);
   }
@@ -736,24 +734,23 @@ void handleLineFollow() {
     lastPing = millis();
     float d = readDistanceCm(3500);
 
-    // Giảm tốc dần từ SLOW_DOWN_CM (35cm) xuống g_obstacleCm (13cm)
-    if (d < SLOW_DOWN_CM) {
-      float span = max(1.0f, (float)(SLOW_DOWN_CM - g_obstacleCm));
-      speedScale = 0.5f + 0.5f * (d - g_obstacleCm) / span;
+    // Giảm tốc dần từ 60cm xuống OBSTACLE_CM (còn 50% tốc độ)
+    if (d < 60) {
+      speedScale = 0.5f + 0.5f * (d - g_obstacleCm) / (60.0f - g_obstacleCm);
       speedScale = constrain(speedScale, 0.5f, 1.0f);
     } else {
       speedScale = 1.0f;
     }
 
-    bool sharpTurn = fabs(lastError) > CURVE_ERR_LIMIT;
-    if (millis() < ignoreUntil || sharpTurn) {  // đang cua gấp hoặc vừa loại nhiễu: xóa bộ đếm
+    if (millis() < ignoreUntil) {                 // THÊM: vừa bị loại là nhiễu thì bỏ qua một lúc
       g_obsHits = 0;
     } else {
       if (d < g_obstacleCm) g_obsHits++;
       else if (g_obsHits > 0) g_obsHits--;
 
-      bool veryClose = (d < VERY_CLOSE_CM) && (g_obsHits >= 2);
-      if (g_obsHits >= OBS_CONFIRM || veryClose) {
+      bool sharpTurn = fabs(lastError) > CURVE_ERR_LIMIT;   // SỬA: cũ 1800
+      bool veryClose = (d < 12) && fabs(lastError) <= 1800; // SỬA: không còn bỏ qua hoàn toàn khi đang cua
+      if ((g_obsHits >= OBS_CONFIRM && !sharpTurn) || veryClose) {  // SỬA: cũ hits >= 2
         g_obsHits = 0;
         Serial.printf(">>> NE VAT CAN d=%.1f\n", d);
         currentState = ROBOT_OBSTACLE_AVOID;
@@ -772,8 +769,6 @@ void handleLineFollow() {
 void handleObstacleAvoid() {
   // Gọi hàm né vật cản gốc (blocking, giữ nguyên 100% logic)
   avoidObstacle();
-  g_obsHits = 0;
-  juncCooldownUntil = millis() + JUNC_COOLDOWN_MS; // tránh mắt bên quẹt line khi nhập lại bị nhận nhầm ngã rẽ
   currentState = ROBOT_LINE_FOLLOW;
 }
 
