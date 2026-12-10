@@ -164,12 +164,14 @@ bool spinToLine(bool left) {
   bool h = false;
   setMotors(left ? -TURN_SPEED : TURN_SPEED, left ? TURN_SPEED : -TURN_SPEED);
   uint32_t t0 = millis();
-  while (millis() - t0 < JUNC_TURN_MAX_MS) {        // pha 1: rời hẳn line cũ (ít nhất JUNC_TURN_MIN_MS)
+  while (millis() - t0 < JUNC_TURN_MAX_MS) {        // pha 1
+    if (userStopCheck && userStopCheck()) { setMotors(0, 0); return false; }
     readLinePosition(h);
     if (millis() - t0 >= JUNC_TURN_MIN_MS && sensorValues[2] < JUNC_HI) break;
   }
   uint8_t ok = 0;
-  while (millis() - t0 < JUNC_TURN_MAX_MS) {        // pha 2: bắt line mới (2 lần liên tiếp)
+  while (millis() - t0 < JUNC_TURN_MAX_MS) {        // pha 2
+    if (userStopCheck && userStopCheck()) { setMotors(0, 0); return false; }
     readLinePosition(h);
     ok = (sensorValues[2] >= JUNC_HI) ? ok + 1 : 0;
     if (ok >= 2) { setMotors(0, 0); delay(30); return true; }
@@ -235,7 +237,7 @@ void handleJunction() {
     lastLineDirection = 0;
   } else {
     bool left = (act == J_LEFT);
-    if (!spinToLine(left)) { finishRun("khong bat lai duoc line sau khi re"); return; }
+    if (!spinToLine(left)) { if (currentState != ROBOT_STANDBY) finishRun("khong bat lai duoc line sau khi re"); return; }
     lastLineDirection = left ? -1 : 1;
   }
 
@@ -257,6 +259,7 @@ bool recoverLine() {
   setMotors(WALL_SPEED + 20, WALL_SPEED + 20);      // 1. đoạn đứt vạch: đi thẳng vượt qua
   uint32_t t0 = millis();
   while (millis() - t0 < GAP_STRAIGHT_MS) {
+    if (userStopCheck && userStopCheck()) { setMotors(0, 0); return false; }
     readLinePosition(h);
     if (h) return true;
   }
@@ -272,6 +275,7 @@ bool recoverLine() {
     setMotors(dir * TURN_SPEED, -dir * TURN_SPEED);
     t0 = millis();
     while (millis() - t0 < span && millis() - tLost < limit) {
+      if (userStopCheck && userStopCheck()) { setMotors(0, 0); return false; }
       readLinePosition(h);
       if (h) { setMotors(0, 0); return true; }
     }

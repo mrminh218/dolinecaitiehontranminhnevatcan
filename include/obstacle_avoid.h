@@ -41,6 +41,7 @@ extern volatile int g_obstacleCm;
 extern volatile RobotState currentState;
 extern float g_lastDistCm;
 extern uint8_t g_obsHits;
+bool emergencyStopPressed();
 
 // ---------------- Biến của phần né vật cản ----------------
 float    speedScale = 1.0f;   // 1.0 = full tốc, giảm dần khi gần vật cản
@@ -143,6 +144,7 @@ void avoidObstacle() {
   uint32_t t0 = millis();
   int clearCnt = 0;
   while (millis() - t0 < OUT_MAX_MS) {
+    if (emergencyStopPressed()) return;
     float d = readDistanceCm(5800);
     clearCnt = (d > 50) ? clearCnt + 1 : 0;
     if (millis() - t0 > OUT_MIN_MS && clearCnt >= 2) break;
@@ -159,6 +161,7 @@ void avoidObstacle() {
   int lostCnt = 0;
   t0 = millis();
   while (millis() - t0 < DIAG_MAX_MS) {
+    if (emergencyStopPressed()) return;
     float d = readDistanceCm(5800);
     if (d < 45) { seen = true; lostCnt = 0; }
     else if (seen && millis() - t0 > 200) {
@@ -178,6 +181,7 @@ void avoidObstacle() {
   uint32_t ts = millis();
   setMotors(170, 170);
   while (millis() - ts < 2500) {
+    if (emergencyStopPressed()) return;
     readLinePosition(h);
     if (h) break;
   }
@@ -187,6 +191,7 @@ void avoidObstacle() {
     ts = millis();
     setMotors(goLeft ? TURN_SPEED : -TURN_SPEED, goLeft ? -TURN_SPEED : TURN_SPEED);
     while (millis() - ts < 1200) {
+      if (emergencyStopPressed()) return;
       readLinePosition(h);
       if (h) break;
     }

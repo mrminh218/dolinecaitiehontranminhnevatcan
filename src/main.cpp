@@ -88,6 +88,25 @@ static const char* kKeyObstacleCm = "obstaclecm";
 static const char* kKeyLineThreshold = "linethreshold";
 
 // Load tunable parameters from NVS (call once in setup)
+static const char* kKeyCalOk = "cal_ok";
+bool g_hasSavedCal = false;
+uint32_t g_btnIgnoreUntil = 0;
+
+void nvsSaveCalibration() {
+  if (!g_prefs.begin(kPrefsNamespace, false)) return;
+  char kMin[10], kMax[10];
+  for (int i = 0; i < 5; i++) {
+    snprintf(kMin, sizeof(kMin), "cmin%d", i);
+    snprintf(kMax, sizeof(kMax), "cmax%d", i);
+    g_prefs.putUShort(kMin, sensorMin[i]);
+    g_prefs.putUShort(kMax, sensorMax[i]);
+  }
+  g_prefs.putBool(kKeyCalOk, true);
+  g_prefs.end();
+  g_hasSavedCal = true;
+  Serial.println("[NVS] Da luu du lieu hieu chuan QTR-5RC");
+}
+
 void nvsLoadParams() {
   if (!g_prefs.begin(kPrefsNamespace, false)) return;
   Kp   = g_prefs.getFloat(kKeyKp, Kp);
@@ -96,7 +115,44 @@ void nvsLoadParams() {
   BASE_SPEED = g_prefs.getInt(kKeyBaseSpeed, BASE_SPEED);
   g_obstacleCm = g_prefs.getInt(kKeyObstacleCm, g_obstacleCm);
   LINE_THRESHOLD = g_prefs.getUShort(kKeyLineThreshold, LINE_THRESHOLD);
+
+  if (g_prefs.getBool(kKeyCalOk, false)) {
+    bool valid = true;
+    char kMin[10], kMax[10];
+    for (int i = 0; i < 5; i++) {
+      snprintf(kMin, sizeof(kMin), "cmin%d", i);
+      snprintf(kMax, sizeof(kMax), "cmax%d", i);
+      uint16_t mn = g_prefs.getUShort(kMin, 1500);
+      uint16_t mx = g_prefs.getUShort(kMax, 0);
+      if (mx <= mn) valid = false;
+      sensorMin[i] = mn;
+      sensorMax[i] = mx;
+    }
+    g_hasSavedCal = valid;
+  }
   g_prefs.end();
+}
+
+void setMotors(int leftSpeed, int rightSpeed);
+
+// Kiem tra nut dung khan cap (GPIO 14 = LOW >= 20ms) khi xe dang chay
+bool emergencyStopPressed() {
+  if (currentState == ROBOT_STANDBY || currentState == ROBOT_CALIBRATING) return false;
+  if (millis() < g_btnIgnoreUntil) return false;
+  if (digitalRead(BTN_MODE_PIN) == LOW) {
+    delay(20);
+    if (digitalRead(BTN_MODE_PIN) == LOW) {
+      setMotors(0, 0);
+      neopixelWrite(RGB_PIN, 40, 30, 0);
+      Serial.println(">>> DUNG KHAN CAP (GPIO 14) -> STANDBY");
+      while (digitalRead(BTN_MODE_PIN) == LOW) delay(10);
+      delay(150);
+      g_btnIgnoreUntil = millis() + 300;
+      currentState = ROBOT_STANDBY;
+      return true;
+    }
+  }
+  return false;
 }
 
 // Save tunable parameters to NVS
@@ -348,14 +404,18 @@ void setup() {
   analogWriteFrequency(PWMA_PIN, 20000);
   analogWriteFrequency(PWMB_PIN, 20000);
   obstacleInit();
-  sideInit();                      // mắt dò line bên trái/phải (GPIO 9, 10)
+  sideInit();
+  userStopCheck = emergencyStopPressed;                      // mắt dò line bên trái/phải (GPIO 9, 10)
   setMotors(0, 0);
 
-  // Khởi động state machine: hiệu chuẩn -> chờ nút -> bám line
-  currentState = ROBOT_CALIBRATING;
-
-  // --- Tải thông số từ NVS ---
+  // --- Tải thông số & dữ liệu hiệu chuẩn từ NVS ---
   nvsLoadParams();
+  if (g_hasSavedCal) {
+    Serial.println("[NVS] Da nap hieu chuan cu -> vao thang STANDBY");
+    currentState = ROBOT_STANDBY;
+  } else {
+    currentState = ROBOT_CALIBRATING;
+  }
 
   // --- Khởi động Event Logger (Core 0 flash writer + LittleFS) ---
   eventLoggerInit();
@@ -425,10 +485,12 @@ void followLine() {
 // ================================================================
 
 void handleCalibrate() {
-  // LED XANH DƯƠNG: hiệu chuẩn cảm biến (giữ nguyên logic từ setup gốc)
+  // LED XANH DƯƠNG: hiệu chuẩn cảm biến và lưu NVS
   neopixelWrite(RGB_PIN, 0, 0, 40);
+  for (int i = 0; i < 5; i++) { sensorMin[i] = 1500; sensorMax[i] = 0; }
   Serial.println("Dang hieu chuan QTR-5RC... Hay dua cam bien quet qua vach den!");
   calibrateSensors();
+  nvsSaveCalibration();
 
   // Gửi telemetry sau khi hiệu chuẩn xong (cảm biến đã có giá trị)
   TelemetrySnapshot snap;
@@ -455,24 +517,42 @@ void handleStandby() {
   }
 
   // Vòng chờ không chặn: đọc cảm biến + cập nhật telemetry ~20Hz trong khi chờ nút
-  while (digitalRead(BTN_MODE_PIN) == HIGH) {
+  while (true) {
     applyPendingStateChange();
+  emergencyStopPressed();
     if (currentState != ROBOT_STANDBY) {
       standbyMsgPrinted = false;
       return;
     }
+    if (millis() >= g_btnIgnoreUntil && digitalRead(BTN_MODE_PIN) == LOW) {
+      delay(25); // chống dội
+      if (digitalRead(BTN_MODE_PIN) == LOW) {
+        uint32_t pressStart = millis();
+        bool longPress = false;
+        while (digitalRead(BTN_MODE_PIN) == LOW) {
+          if (!longPress && millis() - pressStart >= 1200) {
+            longPress = true;
+            neopixelWrite(RGB_PIN, 0, 0, 40); // báo LED xanh dương: vào hiệu chuẩn lại
+          }
+          delay(10);
+        }
+        if (longPress) {
+          standbyMsgPrinted = false;
+          currentState = ROBOT_CALIBRATING;
+          return;
+        }
+        break; // nhấn ngắn -> bắt đầu chạy
+      }
+    }
     uint32_t now = millis();
     if (now - lastTelemetryMs >= 50) {          // ~20 Hz
       lastTelemetryMs = now;
-      setMotors(0, 0);                           // moteur dừng hoàn toàn
+      setMotors(0, 0);
 
-      // Đọc cảm biến và khoảng cách (không thay đổi biến điều khiển)
       bool hasLine = false;
       readLinePosition(hasLine);
       float d = readDistanceCm(5800);
-    g_lastDistCm = d;
 
-      // Cập nhật TelemetrySnapshot và gửi qua WebSocket
       TelemetrySnapshot snap;
       g_lastDistCm = d;
       fillTelemetrySnap(snap, now, 0, 0, d);
@@ -482,7 +562,8 @@ void handleStandby() {
     }
     delay(10);
   }
-  delay(300); // Chống dội phím & kịp rút tay ra
+  delay(250); // Kịp rút tay ra trước khi chạy
+  g_btnIgnoreUntil = millis() + 400; // tránh dội phím khi nhả nút gây dừng khẩn cấp ngay
 
   // LED XANH LÁ: bắt đầu bám line
   neopixelWrite(RGB_PIN, 0, 40, 0);
@@ -509,9 +590,10 @@ void handleLineFollow() {
 }
 
 void handleObstacleAvoid() {
-  // Gọi hàm né vật cản gốc (blocking, giữ nguyên 100% logic)
   avoidObstacle();
-  currentState = ROBOT_LINE_FOLLOW;
+  if (currentState == ROBOT_OBSTACLE_AVOID) {
+    currentState = ROBOT_LINE_FOLLOW;
+  }
 }
 
 // ================================================================
