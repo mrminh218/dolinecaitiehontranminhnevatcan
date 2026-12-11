@@ -21,7 +21,7 @@ bool SWAP_SIDE_SENSORS = false;   // đổi nếu gắn nhầm trái/phải
 #define JUNC_CONFIRM_MS     18    // mắt bên phải sáng liên tục ngần này ms
 #define JUNC_REARM_MS       30    // cả 2 mắt bên tắt liên tục ngần này ms mới bắt ngã rẽ tiếp
 #define JUNC_COOLDOWN_MS   300
-#define JUNC_MAX_ERR      1500    // |lastError| lớn hơn mức này thì bỏ qua (chống nhiễu)
+#define JUNC_MAX_ERR       700    // |lastError| lớn hơn mức này thì bỏ qua (chống nhiễu)
 #define JUNC_CREEP_MS      120    // nhích từ lúc phanh đến khi trục bánh trùng tâm ngã rẽ (PHẢI CHỈNH)
 #define JUNC_CLEAR_MAX_MS  400    // đi thẳng qua ngã rẽ tối đa
 #define JUNC_TURN_MIN_MS    70    // thời gian xoay tối thiểu để rời hẳn line cũ trước khi bắt line mới
@@ -256,12 +256,15 @@ bool recoverLine() {
   uint32_t tLost = millis();
   uint32_t limit = STOP_ON_LOST_MS ? STOP_ON_LOST_MS : SEARCH_MAX_MS;
 
-  setMotors(WALL_SPEED + 20, WALL_SPEED + 20);      // 1. đoạn đứt vạch: đi thẳng vượt qua
   uint32_t t0 = millis();
-  while (millis() - t0 < GAP_STRAIGHT_MS) {
-    if (userStopCheck && userStopCheck()) { setMotors(0, 0); return false; }
-    readLinePosition(h);
-    if (h) return true;
+  // Chỉ đi thẳng vượt đoạn đứt nếu trước đó xe đang chạy khá thẳng (không phải vừa văng ở khúc cua gắt)
+  if (fabs(errTrend()) <= 600.0f) {
+    setMotors(WALL_SPEED + 20, WALL_SPEED + 20);    // 1. đoạn đứt vạch: đi thẳng vượt qua
+    while (millis() - t0 < GAP_STRAIGHT_MS) {
+      if (userStopCheck && userStopCheck()) { setMotors(0, 0); return false; }
+      readLinePosition(h);
+      if (h) return true;
+    }
   }
 
   int dir;                                          // 2. chọn hướng quét: mắt bên > xu hướng error > lần cuối

@@ -91,6 +91,7 @@ static const char* kKeyLineThreshold = "linethreshold";
 static const char* kKeyCalOk = "cal_ok";
 bool g_hasSavedCal = false;
 uint32_t g_btnIgnoreUntil = 0;
+uint32_t g_recoverSlowUntil = 0;
 
 void nvsSaveCalibration() {
   if (!g_prefs.begin(kPrefsNamespace, false)) return;
@@ -205,6 +206,7 @@ void applyPendingStateChange() {
       wasLost = false;
       speedScale = 1.0f;
       g_obsHits = 0;
+      g_recoverSlowUntil = 0;
       noAvoidUntil = 0;
       routeStart();   // bắt đầu lượt chạy mới
     }
@@ -450,7 +452,7 @@ void followLine() {
     return;                                  // <-- thiếu dòng này
   }                                          // <-- và dấu đóng này
 
-  if (wasLost) { neopixelWrite(RGB_PIN, 0, 40, 0); wasLost = false; lastError = (float)position; }
+  if (wasLost) { neopixelWrite(RGB_PIN, 0, 40, 0); wasLost = false; lastError = (float)position; g_recoverSlowUntil = millis() + 300; }
 
   // PID (mục tiêu position = 0)
   float error = (float)position;
@@ -461,8 +463,9 @@ void followLine() {
 
   float correction = (Kp * error) + (Ki * integral) + (Kd * derivative);
 
-  int dynamicBase = BASE_SPEED - (abs(position) / 12);
-  dynamicBase = constrain(dynamicBase, 90, BASE_SPEED);
+  int dynamicBase = BASE_SPEED - (abs(position) / 9);
+  dynamicBase = constrain(dynamicBase, 35, BASE_SPEED);
+  if (millis() < g_recoverSlowUntil && dynamicBase > 115) dynamicBase = 115; // tránh phóng vọt qua vạch khi vừa bắt lại line chéo góc
   dynamicBase = (int)(dynamicBase * speedScale);
 
   int leftSpeed = dynamicBase + (int)correction;
@@ -573,6 +576,7 @@ void handleStandby() {
   wasLost = false;
   speedScale = 1.0f;
   g_obsHits = 0;
+      g_recoverSlowUntil = 0;
   noAvoidUntil = 0;
   routeStart();                              // reset route/đếm ngã rẽ/đồng hồ chạy
   currentState = ROBOT_LINE_FOLLOW;
