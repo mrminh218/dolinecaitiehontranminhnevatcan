@@ -31,13 +31,13 @@ bool SWAP_MOTORS = true;     // Đổi kênh Trái <-> Phải nếu đấu chéo
 bool REVERSE_SENSORS = true; // Đảo thứ tự mắt 1..5 <-> 5..1
 
 // Tốc độ (Thang PWM 0 - 255)
-volatile int BASE_SPEED = 190; // Tốc độ chạy thẳng cơ bản (Core 0 <-> Core 1)
+volatile int BASE_SPEED = 175; // Tốc độ chạy thẳng cơ bản (Core 0 <-> Core 1)
 int MAX_SPEED = 255;  // Tốc độ tối đa cho bánh ngoài khi cua
 int TURN_SPEED = 160; // Tốc độ xoay tìm line khi bị mất dấu hoàn toàn
 
 // Hệ số PID (Cần tinh chỉnh thực tế theo độ nặng khung xe & điện áp pin)
-volatile float Kp = 0.095; // Độ nhạy bẻ lái theo mức độ lệch (Core 0 <-> Core 1)
-volatile float Kd = 0.550; // Lực hãm chống văng đuôi khi vào cua gắt (Core 0 <-> Core 1)
+volatile float Kp = 0.120; // Độ nhạy bẻ lái theo mức độ lệch (Core 0 <-> Core 1)
+volatile float Kd = 0.800; // Lực hãm chống văng đuôi khi vào cua gắt (Core 0 <-> Core 1)
 volatile float Ki = 0.000; // Thường để 0 với xe dò line tốc độ trung bình (Core 0 <-> Core 1)
 
 // Ngưỡng nhận diện vạch đen (0 - 1000 sau hiệu chuẩn)
@@ -443,29 +443,30 @@ void followLine() {
     }
   }
   if (!hasLine) {
+    int spinSpd = (TURN_SPEED > 150) ? 150 : TURN_SPEED;
     lastError = (lastLineDirection < 0) ? -2000 : 2000;
     if (lastLineDirection < 0) {
-      setMotors(-TURN_SPEED, TURN_SPEED + 40);
+      setMotors(-spinSpd, spinSpd);
     } else {
-      setMotors(TURN_SPEED + 40, -TURN_SPEED);
+      setMotors(spinSpd, -spinSpd);
     }
-    return;                                  // <-- thiếu dòng này
-  }                                          // <-- và dấu đóng này
+    return;
+  }
 
-  if (wasLost) { neopixelWrite(RGB_PIN, 0, 40, 0); wasLost = false; lastError = (float)position; g_recoverSlowUntil = millis() + 300; }
+  if (wasLost) { neopixelWrite(RGB_PIN, 0, 40, 0); wasLost = false; lastError = (float)position; g_recoverSlowUntil = millis() + 350; }
 
   // PID (mục tiêu position = 0)
   float error = (float)position;
   integral += error;
   integral = constrain(integral, -5000, 5000);
-  float derivative = error - lastError;
+  float derivative = constrain(error - lastError, -250.0f, 250.0f); // chống cú giật D đánh lái ngược chiều
   lastError = error;
 
   float correction = (Kp * error) + (Ki * integral) + (Kd * derivative);
 
-  int dynamicBase = BASE_SPEED - (abs(position) / 9);
+  int dynamicBase = BASE_SPEED - (abs(position) / 6);
   dynamicBase = constrain(dynamicBase, 35, BASE_SPEED);
-  if (millis() < g_recoverSlowUntil && dynamicBase > 115) dynamicBase = 115; // tránh phóng vọt qua vạch khi vừa bắt lại line chéo góc
+  if (millis() < g_recoverSlowUntil && dynamicBase > 60) dynamicBase = 60; // hãm nhẹ sau khi vừa bắt lại line chéo góc
   dynamicBase = (int)(dynamicBase * speedScale);
 
   int leftSpeed = dynamicBase + (int)correction;

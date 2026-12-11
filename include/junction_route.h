@@ -28,6 +28,12 @@ bool SWAP_SIDE_SENSORS = false;   // đổi nếu gắn nhầm trái/phải
 #define JUNC_TURN_MAX_MS  1500    // xoay tối đa trước khi bỏ cuộc
 #define GAP_STRAIGHT_MS    130    // mất line: đi thẳng vượt đoạn đứt trước khi quay tìm
 #define SEARCH_MAX_MS     1800    // tổng thời gian tìm line trước khi bỏ cuộc
+#define U_CREEP_MS         150    // cua chữ U: tiến vào giữa đáy chữ U trước khi xoay
+#define U_CREEP_SPEED      130    // tốc độ tiến vào giữa đáy chữ U
+#define U_SPIN_SPEED       155    // tốc độ xoay nhảy sang nhánh đối diện
+#define U_SPIN_MIN_MS      140    // thời gian xoay tối thiểu để thoát khỏi mép đáy cũ
+#define U_SPIN_MAX_MS     1000    // thời gian xoay tối đa một chiều tìm nhánh bên cạnh
+#define U_ALIGN_MS          55    // xoay thêm ngắn sau khi mắt giữa chạm vạch để thân xe song song nhánh ra
 
 // ---------------- 3. ĐIỀU KIỆN DỪNG (tùy chỉnh) ----------------
 bool     JUNCTION_ENABLED      = true;   // false: tắt hẳn xử lý ngã rẽ
@@ -256,10 +262,43 @@ bool recoverLine() {
   uint32_t tLost = millis();
   uint32_t limit = STOP_ON_LOST_MS ? STOP_ON_LOST_MS : SEARCH_MAX_MS;
 
+  int dir;                                          // chọn hướng: mắt bên > xu hướng error > lần cuối
+  if (readSide(false) && !readSide(true))      dir = -1;
+  else if (readSide(true) && !readSide(false)) dir = 1;
+  else if (fabs(errTrend()) > 100)             dir = (errTrend() > 0) ? 1 : -1;
+  else                                         dir = (lastLineDirection != 0) ? lastLineDirection : 1;
+
   uint32_t t0 = millis();
-  // Chỉ đi thẳng vượt đoạn đứt nếu trước đó xe đang chạy khá thẳng (không phải vừa văng ở khúc cua gắt)
-  if (fabs(errTrend()) <= 600.0f) {
-    setMotors(WALL_SPEED + 20, WALL_SPEED + 20);    // 1. đoạn đứt vạch: đi thẳng vượt qua
+  // A. Vào cua gắt / chữ U: chạy thẳng đưa tâm xe vào giữa góc cua rồi xoay dứt khoát nhảy sang nhánh bên cạnh
+  if (fabs(errTrend()) > 600.0f) {
+    setMotors(U_CREEP_SPEED, U_CREEP_SPEED);
+    t0 = millis();
+    while (millis() - t0 < U_CREEP_MS) {
+      if (userStopCheck && userStopCheck()) { setMotors(0, 0); return false; }
+      delay(5);
+    }
+
+    setMotors(dir * U_SPIN_SPEED, -dir * U_SPIN_SPEED);
+    t0 = millis();
+    uint8_t ok = 0;
+    while (millis() - t0 < U_SPIN_MAX_MS && millis() - tLost < limit) {
+      if (userStopCheck && userStopCheck()) { setMotors(0, 0); return false; }
+      readLinePosition(h);
+      if (millis() - t0 >= U_SPIN_MIN_MS) {
+        ok = (sensorValues[2] >= JUNC_HI) ? (ok + 1) : 0;
+        if (ok >= 2) {
+          delay(U_ALIGN_MS);                        // xoay thêm để thân xe quay đủ góc trước khi bật PID
+          setMotors(0, 0);
+          delay(40);
+          juncCooldownUntil = millis() + 450;       // tránh mắt bên kích hoạt nhầm ngã rẽ ngay khi vừa nhảy nhánh
+          return true;
+        }
+      }
+    }
+    dir = -dir;                                     // dự phòng nếu quá U_SPIN_MAX_MS vẫn chưa thấy line
+  } else {
+    // B. Đang chạy thẳng mà mất line (đứt vạch): đi thẳng vượt qua trước
+    setMotors(WALL_SPEED + 20, WALL_SPEED + 20);
     while (millis() - t0 < GAP_STRAIGHT_MS) {
       if (userStopCheck && userStopCheck()) { setMotors(0, 0); return false; }
       readLinePosition(h);
@@ -267,20 +306,15 @@ bool recoverLine() {
     }
   }
 
-  int dir;                                          // 2. chọn hướng quét: mắt bên > xu hướng error > lần cuối
-  if (readSide(false) && !readSide(true))      dir = -1;
-  else if (readSide(true) && !readSide(false)) dir = 1;
-  else if (fabs(errTrend()) > 100)             dir = (errTrend() > 0) ? 1 : -1;
-  else                                         dir = (lastLineDirection != 0) ? lastLineDirection : 1;
-
-  uint32_t span = 250;                              // 3. quét rộng dần: phải, trái x2, phải x4...
+  int recSpeed = (TURN_SPEED > 140) ? 140 : TURN_SPEED;
+  uint32_t span = 450;
   while (millis() - tLost < limit) {
-    setMotors(dir * TURN_SPEED, -dir * TURN_SPEED);
+    setMotors(dir * recSpeed, -dir * recSpeed);
     t0 = millis();
     while (millis() - t0 < span && millis() - tLost < limit) {
       if (userStopCheck && userStopCheck()) { setMotors(0, 0); return false; }
       readLinePosition(h);
-      if (h) { setMotors(0, 0); return true; }
+      if (h) { setMotors(0, 0); delay(35); return true; }
     }
     dir = -dir;
     span *= 2;
