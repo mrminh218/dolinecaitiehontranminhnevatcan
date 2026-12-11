@@ -19,14 +19,14 @@
 
 #define OBSTACLE_CM     18   // giá trị mặc định ban đầu cho g_obstacleCm
 
-// Thông số đường cong (hiệu suất cao từ obstacle_avoid.h)
-#define ARC_FAST        230  // bánh ngoài khi bẻ
-#define ARC_SLOW         60  // bánh trong khi bẻ
-#define OUT_MIN_MS      300  // bẻ ra tối thiểu
-#define OUT_MAX_MS     1000  // bẻ ra tối đa (vật rất to)
-#define OUT_EXTRA_MS     80  // bẻ thêm sau khi thoáng, chừa lề cho thân xe
-#define DIAG_MAX_MS    2200  // đi chéo tối đa
-#define TAIL_MS         350  // đi thêm sau khi hết thấy vật, cho đuôi xe qua
+// Thông số né vật cản vuông góc (chữ nhật) — dễ tinh chỉnh góc 90 độ & quãng đường
+#define OBS_TURN_PWM      155   // tốc độ xoay tại chỗ (0-255)
+#define OBS_TURN90_L_MS   320   // thời gian xoay 90 độ sang TRÁI (tăng nếu thiếu góc, giảm nếu lố)
+#define OBS_TURN90_R_MS   320   // thời gian xoay 90 độ sang PHẢI (tăng nếu thiếu góc, giảm nếu lố)
+#define OBS_DRIVE_PWM     150   // tốc độ chạy thẳng các đoạn né vật cản
+#define OBS_OUT_MS        450   // thời gian chạy thẳng ra khỏi line (độ rộng né)
+#define OBS_PASS_MS       850   // thời gian chạy thẳng song song vật cản (chiều dài né)
+#define OBS_RETURN_MAX_MS 2000  // thời gian tối đa chạy thẳng quay về tìm lại line
 
 // ---------------- Phụ thuộc từ file chính ----------------
 void setMotors(int leftSpeed, int rightSpeed);
@@ -119,83 +119,95 @@ void brakeHard() {
   delay(40);
 }
 
-void arcTurn(bool toLeft, uint32_t ms) {
-  if (toLeft) setMotors(ARC_SLOW, ARC_FAST);
-  else        setMotors(ARC_FAST, ARC_SLOW);
-  delay(ms);
+bool obsDelayCheck(uint32_t ms) {
+  uint32_t t0 = millis();
+  while (millis() - t0 < ms) {
+    if (emergencyStopPressed()) return false;
+    delay(10);
+  }
+  return true;
+}
+
+bool obsTurn90(bool toLeft) {
+  uint32_t dur = toLeft ? OBS_TURN90_L_MS : OBS_TURN90_R_MS;
+  setMotors(toLeft ? -OBS_TURN_PWM : OBS_TURN_PWM,
+            toLeft ? OBS_TURN_PWM : -OBS_TURN_PWM);
+  if (!obsDelayCheck(dur)) return false;
+  setMotors(0, 0);
+  return obsDelayCheck(60);
+}
+
+bool obsDriveMs(int pwm, uint32_t ms) {
+  setMotors(pwm, pwm);
+  if (!obsDelayCheck(ms)) return false;
+  setMotors(0, 0);
+  return obsDelayCheck(50);
 }
 
 void avoidObstacle() {
   brakeHard();
   neopixelWrite(RGB_PIN, 40, 0, 40);
 
-  // Quét vùng thoát hai bên (bỏ qua vùng chính diện 75..105 bị vật trước mặt che)
+  // Chọn hướng né thoáng hơn (Trái / Phải)
   float dl = sweepClearScore(115, SERVO_LEFT);
   float dr = sweepClearScore(65,  SERVO_RIGHT);
   Serial.printf("do thoang: trai=%.1f phai=%.1f -> chon %s\n",
                 dl, dr, (dl >= dr) ? "TRAI" : "PHAI");
   bool goLeft = (dl >= dr);
 
-  // 1. Bẻ ra đến khi phía trước thoáng
   servoWrite(SERVO_CENTER);
-  delay(150);
-  if (goLeft) setMotors(ARC_SLOW, ARC_FAST);
-  else        setMotors(ARC_FAST, ARC_SLOW);
-  uint32_t t0 = millis();
-  int clearCnt = 0;
-  while (millis() - t0 < OUT_MAX_MS) {
-    if (emergencyStopPressed()) return;
-    float d = readDistanceCm(5800);
-    clearCnt = (d > 50) ? clearCnt + 1 : 0;
-    if (millis() - t0 > OUT_MIN_MS && clearCnt >= 2) break;
-    delay(10);
-  }
-  delay(OUT_EXTRA_MS);
-  uint32_t outMs = millis() - t0;
+  if (!obsDelayCheck(120)) return;
 
-  // 2. Đi chéo, servo nhìn vào vật, hết thấy vật thì đi thêm TAIL_MS
-  int sideAngle = goLeft ? SERVO_RIGHT : SERVO_LEFT;
-  servoWrite(sideAngle);
-  setMotors(170, 170);
-  bool seen = false;
-  int lostCnt = 0;
-  t0 = millis();
-  while (millis() - t0 < DIAG_MAX_MS) {
-    if (emergencyStopPressed()) return;
-    float d = readDistanceCm(5800);
-    if (d < 45) { seen = true; lostCnt = 0; }
-    else if (seen && millis() - t0 > 200) {
-      if (++lostCnt >= 2) break;
-    }
-    if (!seen && millis() - t0 > 700) break;
-    delay(15);
-  }
-  if (seen) delay(TAIL_MS);
-  servoWrite(SERVO_CENTER);
+  // 1. Quay 90 độ ra khỏi line
+  if (!obsTurn90(goLeft)) return;
 
-  // 3. Bẻ ngược lại đúng gấp đôi góc đã bẻ ra
-  arcTurn(!goLeft, outMs * 2);
+  // 2. Chạy thẳng ra khỏi line
+  if (!obsDriveMs(OBS_DRIVE_PWM, OBS_OUT_MS)) return;
 
-  // 4. Chạy chéo về line, thấy line là dừng
+  // 3. Quay 90 độ song song với vật cản
+  if (!obsTurn90(!goLeft)) return;
+
+  // 4. Chạy thẳng song song qua vật cản
+  if (!obsDriveMs(OBS_DRIVE_PWM, OBS_PASS_MS)) return;
+
+  // 5. Quay 90 độ hướng vuông góc về lại line
+  if (!obsTurn90(!goLeft)) return;
+
+  // 6. Chạy thẳng về phía line cho đến khi chạm line
   bool h = false;
   uint32_t ts = millis();
-  setMotors(170, 170);
-  while (millis() - ts < 2500) {
+  setMotors(OBS_DRIVE_PWM, OBS_DRIVE_PWM);
+  while (millis() - ts < OBS_RETURN_MAX_MS) {
     if (emergencyStopPressed()) return;
     readLinePosition(h);
     if (h) break;
   }
+  setMotors(0, 0);
+  if (!obsDelayCheck(50)) return;
 
-  // 5. Chưa thấy line thì xoay nhẹ về phía line để tìm
-  if (!h) {
-    ts = millis();
-    setMotors(goLeft ? TURN_SPEED : -TURN_SPEED, goLeft ? -TURN_SPEED : TURN_SPEED);
-    while (millis() - ts < 1200) {
-      if (emergencyStopPressed()) return;
-      readLinePosition(h);
-      if (h) break;
+  // 7. Xoay 90 độ về lại hướng đi tiếp trên line (dừng sớm nếu mắt giữa bắt trúng line)
+  uint32_t alignMax = (goLeft ? OBS_TURN90_L_MS : OBS_TURN90_R_MS) + 250;
+  setMotors(goLeft ? -OBS_TURN_PWM : OBS_TURN_PWM,
+            goLeft ? OBS_TURN_PWM : -OBS_TURN_PWM);
+  ts = millis();
+  uint8_t ok = 0;
+  while (millis() - ts < (h ? alignMax : 1200)) {
+    if (emergencyStopPressed()) return;
+    bool lineNow = false;
+    readLinePosition(lineNow);
+    if (h) {
+      if (millis() - ts >= 100) {
+        extern uint16_t sensorValues[5];
+        ok = (sensorValues[2] >= 600) ? (ok + 1) : 0;
+        if (ok >= 2) break;
+      }
+    } else if (lineNow) {
+      h = true;
+      break;
     }
   }
+  setMotors(0, 0);
+  if (!obsDelayCheck(35)) return;
 
   integral = 0;
   lastError = 0;
